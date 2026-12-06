@@ -7,12 +7,16 @@
 ---
 
 ## 演示
+https://github.com/user-attachments/assets/d72b90d9-f6bb-42ba-9e06-cbce99e9a744
 
-[▶ 点击观看演示](https://github.com/Wy12aa/EchoMusic-lyric-stage/blob/main/assets/demo.mp4)
+
+
 
 ---
 
 ## 功能
+
+
 
 **歌词**
 
