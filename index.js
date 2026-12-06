@@ -789,6 +789,15 @@ export function activate(ctx) {
       // 分组标题只作为一个"标记"参与后面的分组/折叠/搜索，不当 VNode 直接渲染
       const groupTitle = text => ({ __lsTitle: text });
 
+      const ago = ts => {
+        const d = Date.now() - Number(ts || 0);
+        if (!isFinite(d) || d < 0) return '';
+        if (d < 60000) return '刚刚';
+        const m = Math.round(d / 60000);
+        if (m < 60) return m + ' 分钟前';
+        return Math.round(m / 60) + ' 小时前';
+      };
+
       const healthBlock = () =>
         tag(h('div', { style: { display: 'grid', gap: '5px', fontSize: '11px', marginTop: '2px' } }, [
           h('div', { style: { opacity: '.7' } }, [
@@ -798,7 +807,8 @@ export function activate(ctx) {
               : h('span', { style: { color: '#39d98a', fontWeight: '600' } }, '正常'),
           ]),
           health.tick
-            ? h('div', { style: { color: '#ff9b9b', lineHeight: '1.5', wordBreak: 'break-word' } }, health.tick.msg)
+            ? h('div', { style: { color: '#ff9b9b', lineHeight: '1.5', wordBreak: 'break-word' } },
+              health.tick.msg + (health.tick.at ? '（' + ago(health.tick.at) + '）' : ''))
             : null,
           health.tick
             ? h('button', {

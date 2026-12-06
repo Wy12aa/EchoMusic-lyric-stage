@@ -1,7 +1,7 @@
 {
   "id": "lyric-stage",
   "name": "副屏词幕",
-  "version": "0.83.0",
+  "version": "0.83.1",
   "description": "把歌词和实时频谱做成一块可放副屏的浮层：渐变/逐字高亮、三层频谱与边缘光、三种背景光晕、可拖动进度条与播放控制。",
   "author": "Wy12aa",
   "icon": "icon.svg",

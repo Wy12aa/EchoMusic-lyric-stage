@@ -1016,6 +1016,12 @@ export function activateWindow(ctx) {
           console.warn('[lyric-stage] 频谱订阅失败', error);
         }
 
+        // 启动时把上一次运行留下的异常记录清掉：
+        // 恢复逻辑只在运行期内生效，重启后内存标记是空的，旧记录会一直挂在设置面板上
+        try {
+          ctx.storage.set('tickError', null).catch(() => {});
+        } catch (error) {}
+
         rafId = requestAnimationFrame(tick);
       });
 
