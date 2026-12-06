@@ -6,6 +6,16 @@
 
 ---
 
+## 演示
+
+https://github.com/Wy12aa/EchoMusic-lyric-stage/raw/main/assets/demo.mp4
+
+<video src="https://github.com/Wy12aa/EchoMusic-lyric-stage/raw/main/assets/demo.mp4" controls muted playsinline width="100%"></video>
+
+> 视频约 55MB；也可以 clone 后直接打开 `assets/demo.mp4`。
+
+---
+
 ## 功能
 
 **歌词**
