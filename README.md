@@ -8,11 +8,11 @@
 
 ## 演示
 
-https://github.com/Wy12aa/EchoMusic-lyric-stage/raw/main/assets/demo.mp4
+[▶ 点击观看演示（在线播放）](https://github.com/Wy12aa/EchoMusic-lyric-stage/blob/main/assets/demo.mp4)
 
-<video src="https://github.com/Wy12aa/EchoMusic-lyric-stage/raw/main/assets/demo.mp4" controls muted playsinline width="100%"></video>
-
-> 视频约 55MB；也可以 clone 后直接打开 `assets/demo.mp4`。
+> GitHub 会过滤 README 里手写的 `<video>` 标签，只有它自己托管的附件（`user-attachments`）才会内联成播放器。
+> 想让它像别人那样直接点开就播：在 GitHub 网页上编辑本文件，把 `assets/demo.mp4` 拖进编辑框，
+> 会生成一行 `https://github.com/user-attachments/assets/…`，把那行放在这里替换掉上面的链接即可。
 
 ---
 
