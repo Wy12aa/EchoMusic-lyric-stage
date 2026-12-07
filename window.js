@@ -1339,6 +1339,18 @@ export function activateWindow(ctx) {
         }
       };
 
+      // 控制条上的「编辑窗口」：等价于设置里的 windowEdit，省得每次进设置
+      const toggleWindowEdit = () => {
+        const next = !cfg.value.windowEdit;
+        cfg.value.windowEdit = next;
+        // 必须落盘：窗口每 1.5s 轮询一次 settings，不写回会被立刻覆盖
+        try {
+          Promise.resolve(ctx.storage.get('settings'))
+            .then(saved => ctx.storage.set('settings', Object.assign({}, saved || {}, { windowEdit: next })))
+            .catch(() => {});
+        } catch (error) {}
+      };
+
       // 播放控制图标
       const CTRL_ICON = {
         prev: 'M6 6h2v12H6zm3.5 6L18 6v12z',
@@ -1354,6 +1366,8 @@ export function activateWindow(ctx) {
         modeList: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
         modeRandom: 'M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z',
         modeSingle: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z',
+        // 编辑窗口：四角括号（调整区域），比锁更贴近「可拖动/可缩放」
+        layout: 'M3 5v4h2V5h4V3H5c-1.1 0-2 .9-2 2zm2 10H3v4c0 1.1.9 2 2 2h4v-2H5v-4zm14 4h-4v2h4c1.1 0 2-.9 2-2v-4h-2v4zm0-16h-4v2h4v4h2V5c0-1.1-.9-2-2-2z',
       };
       const ctrlBtn = (icon, onClick, title) =>
         h('button', {
@@ -3068,6 +3082,48 @@ export function activateWindow(ctx) {
                     ]);
                   })()
                   : null,
+              ]),
+              // 分隔线 + 编辑窗口
+              h('div', {
+                style: {
+                  width: '1px',
+                  height: '16px',
+                  margin: '0 3px',
+                  background: 'rgba(255,255,255,.16)',
+                },
+              }),
+              h('button', {
+                type: 'button',
+                title: c.windowEdit ? '完成编辑（锁定窗口）' : '编辑窗口：拖动顶部条移动，右下角缩放',
+                onClick: event => {
+                  event.stopPropagation();
+                  toggleWindowEdit();
+                },
+                onPointerdown: event => event.stopPropagation(),
+                onMousedown: event => event.stopPropagation(),
+                style: {
+                  width: '30px',
+                  height: '30px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '0',
+                  border: 'none',
+                  borderRadius: '50%',
+                  cursor: 'pointer',
+                  color: c.windowEdit ? '#fff' : ink(),
+                  background: c.windowEdit ? withAlpha(accent(), 0.55) : 'transparent',
+                  opacity: c.windowEdit ? '1' : '.85',
+                  transition: 'background .18s ease, opacity .18s ease',
+                },
+              }, [
+                h('svg', {
+                  width: '16',
+                  height: '16',
+                  viewBox: '0 0 24 24',
+                  fill: 'currentColor',
+                  style: { display: 'block' },
+                }, [h('path', { d: CTRL_ICON.layout })]),
               ]),
               // 编辑模式：遮罩只盖住按钮组，避免误触；保存按钮在遮罩之外
               c.ctrlEdit
