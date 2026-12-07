@@ -58,13 +58,24 @@ const PANEL_CSS = `
 // 窗口类偏好（字号、行距、字体、控制条位置、穿透）不覆盖，保留用户自己的习惯。
 const LOOK_BASE = {
   followAccent: false,
+  sideColorMode: 'custom',
+  playedColorMode: 'custom',
+  ghostColorMode: 'custom',
+  specColorMode: 'custom',
+  strokeColorMode: 'dark',
   charStyle: 'fill',
   charJump: 2,
+  lineGlow: 'line',
+  longGlow: true,
+  longGlowMin: 700,
+  longGlowAmt: 45,
+  longScale: 8,
   charOutline: 0,
   charShadow: 0,
   curPlate: 0,
   focusBlur: true,
   focusBlurAmt: 50,
+  rowBlur: 0,
   bgOpacity: 62,
   bgCover: true,
   bgCoverBlur: 24,
@@ -75,6 +86,7 @@ const LOOK_BASE = {
   layers: 2,
   gain: 100,
   punch: 100,
+  specDelay: 0,
   peakCap: true,
   sideBars: true,
   sideMode: 'ticks',
@@ -105,6 +117,7 @@ const BUILTIN_PRESETS = [
       spectrumColor: '#ff4d4d',
       sideTint: '#ff4d4d',
       sideCustom: false,
+  sideColorMode: 'spec',
       spectrumColorMode: 'solid',
       specLowColor: '#ff2f45',
       specMidColor: '#ff7a3d',
@@ -125,6 +138,7 @@ const BUILTIN_PRESETS = [
       spectrumColor: '#5aa9ff',
       sideTint: '#5aa9ff',
       sideCustom: false,
+  sideColorMode: 'spec',
       sideMode: 'beam',
       sideWidth: 3,
       sideLength: 260,
@@ -151,6 +165,7 @@ const BUILTIN_PRESETS = [
       spectrumColor: '#f2b544',
       sideTint: '#f2b544',
       sideCustom: false,
+  sideColorMode: 'spec',
       spectrumStyle: 'bars',
       barWidth: 2,
       barGap: 5,
@@ -174,6 +189,7 @@ const BUILTIN_PRESETS = [
       spectrumColor: '#dfe3ea',
       sideTint: '#dfe3ea',
       sideCustom: false,
+  sideColorMode: 'spec',
       spectrumColorMode: 'solid',
       specLowColor: '#cfd6e0',
       specMidColor: '#e8edf5',
@@ -190,26 +206,118 @@ const PRESET_KEYS = ['followAccent', 'lyricColor', 'ghostColor', 'tipColor', 'sh
 
 const DEFAULTS = {
   bgOpacity: 62,
+  metaShow: true,
   metaSize: 12,
+  bgOrder: ['cover', 'glow', 'side', 'grain'],
+  charMode: 'auto',
+  glowScope: 'note',
+  glowTail: 1500,
+  glowKeep: false,
+  glowAuto: true,
+  interludeShow: true,
+  interludeGap: 6,
+  // 间奏省略号：点的直径（占当前行字号 %）与独占空档的高度（占行高 %）
+  interludeSize: 24,
+  interludeHold: 50,
+  scrollEase: 'out',
+  // 自定义曲线：两个控制点，按百分比存（100 = 1.00）。y > 100 就是过冲回弹
+  easeX1: 22,
+  easeY1: 61,
+  easeX2: 36,
+  easeY2: 100,
+  // 物理弹簧：刚度 k（ω₀²）与阻尼比 ζ（按百分比存，80 = 0.80，< 100 才会过冲）
+  springK: 180,
+  springZ: 80,
+  scrollDurUp: 440,
+  scrollDurDown: 440,
+  scrollDelay: 0,
+  // 触发时机：唱完最后一个字才走；按剩余时间反推起点，保证开唱时刚好落位
+  scrollDepartLast: false,
+  scrollSync: false,
+  // 换行错峰：每远一行晚多少毫秒（0 = 整排同时动）
+  scrollStagger: 0,
+  scrollStaggerRev: false,
+  // 换行脉冲：换行瞬间整块做一次「呼吸」（推进 / 缩放 / 模糊 / 侧摆），过去就归零
+  pulseOn: false,
+  pulseMs: 520,
+  pulseScale: 1.5,
+  pulseBlur: 2,
+  pulseZ: 40,
+  pulseSway: 20,
+  layerOpacity: { cover: 100, glow: 100, side: 100, grain: 100 },
   lyricAlign: 'center',
+  layoutMode: 'continuous',
+  // 歌词进行方向：up = 下一句在下、整排往上走；down = 下一句在上、整排往下走
+  lyricDir: 'up',
+  fixedRows: 5,
+  fixedRowPos: 3,
   lineGap: 100,
   cornerCover: false,
   cornerCoverSize: 46,
+  coverStage: false,
+  coverStageCol: 46,
+  coverStageSize: 74,
+  coverStageSpin: true,
+  coverStageSpinMs: 24000,
   bootFade: true,
   lineEnter: true,
   lineEnterAmt: 26,
   breath: true,
   breathAmt: 15,
+  floatOn: false,
+  floatAmt: 6,
+  floatMs: 3200,
+  fanOn: false,
+  fanAngle: 15,
+  fanArc: 100,
+  fanTilt: 0,
+  d3On: false,
+  d3Xb: 0,
+  d3Yb: 0,
+  d3Zb: 0,
+  d3Xg: 0,
+  d3Yg: 0,
+  d3Zg: 0,
+  d3Cur: 0,
+  d3Depth: 100,
+  d3OffX: 0,
+  d3OffY: 0,
+  d3OffZ: 0,
+  d3Decay: 'lin',
+  d3RowX: 0,
+  d3RowY: 0,
+  d3RowZ: 0,
+  d3RowScale: 0,
+  d3Light: 0,
+  d3LightAng: -35,
+  d3LightColor: '#ffffff',
+  d3CamX: 50,
+  d3CamY: 50,
+  d3Persp: 900,
+  d3Auto: 0,
+  d3Nod: 30,
+  d3AutoMs: 6000,
+  subGap: 32,
   breathBg: true,
   peakCap: true,
   idleCover: true,
   idleDelay: 5,
   transMode: 'cur',
+  transScale: 42,
+  transOpacity: 80,
+  romaScale: 36,
+  romaOpacity: 68,
   romaMode: 'off',
   charStyle: 'fill',
   charJump: 2,
+  lineGlow: 'line',
+  longGlow: true,
+  longGlowMin: 700,
+  longGlowAmt: 45,
+  longScale: 8,
   focusBlur: true,
   focusBlurAmt: 50,
+  rowBlur: 0,
   charOutline: 0,
   charShadow: 0,
   curPlate: 0,
@@ -249,7 +357,13 @@ const DEFAULTS = {
   sideGlow: 10,
   sideHue: 60,
   followAccent: true,
+  playedColorMode: 'accent',
+  ghostColorMode: 'gray',
+  strokeColorMode: 'dark',
+  specColorMode: 'accent',
+  strokeColor: '#000000',
   sideCustom: false,
+  sideColorMode: 'spec',
   sideTint: '#8b7cf6',
   lyricColor: '#ffffff',
   ghostColor: '#8a8a94',
@@ -280,7 +394,7 @@ export function activate(ctx) {
       const search = ref('');
       const collapsed = reactive({});
       // 浮窗把运行异常/逐字检测结果写进 storage，设置面板这边轮询读
-      const health = reactive({ tick: null, chars: null });
+      const health = reactive({ tick: null, chars: null, inter: null, frame: null });
       let healthTimer = 0;
       const readHealth = () => {
         try {
@@ -291,6 +405,16 @@ export function activate(ctx) {
         try {
           Promise.resolve(ctx.storage.get('charProbe'))
             .then(v => { health.chars = v && typeof v.has === 'boolean' ? v : null; })
+            .catch(() => {});
+        } catch (error) {}
+        try {
+          Promise.resolve(ctx.storage.get('interludeProbe'))
+            .then(v => { health.inter = v && typeof v.gap === 'number' ? v : null; })
+            .catch(() => {});
+        } catch (error) {}
+        try {
+          Promise.resolve(ctx.storage.get('frameProbe'))
+            .then(v => { health.frame = v && typeof v.fps === 'number' ? v : null; })
             .catch(() => {});
         } catch (error) {}
       };
@@ -343,6 +467,9 @@ export function activate(ctx) {
         Promise.resolve(ctx.storage.get('settings'))
           .then(saved => {
             if (saved && typeof saved === 'object') Object.assign(draft, { ...DEFAULTS, ...saved });
+            // 已经删掉的选项回落到默认值：老配置里存着 'steps' 的话，
+            // 面板上会一个都不高亮、动效又悄悄变回缓出，不如直接改掉。
+            if (String(draft.scrollEase) === 'steps') draft.scrollEase = 'out';
             ui.savedJson = draftJson();
           })
           .catch(() => {});
@@ -358,7 +485,8 @@ export function activate(ctx) {
       };
 
       // 编辑态开关不进预设，避免应用预设时突然进入拖动模式
-      const PRESET_SKIP = ['ctrlEdit', 'windowEdit'];
+      // specDelay 是「这台设备/这副耳机」的延迟，跟着人走不跟着外观走，所以不进预设
+      const PRESET_SKIP = ['ctrlEdit', 'windowEdit', 'specDelay'];
 
       // 当前设置的可比较快照（排除编辑态开关）
       const draftJson = () => {
@@ -504,7 +632,7 @@ export function activate(ctx) {
       const segment = (key, options) =>
         h(
           'div',
-          { style: { display: 'flex', gap: '6px' } },
+          { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
           options.map(option =>
             h(
               'button',
@@ -530,6 +658,71 @@ export function activate(ctx) {
           ),
         );
 
+      // 曲线预览：横轴 = 时间，纵轴 = 进度。那条 y=1 的虚线就是"到位"，
+      // 曲线冲到它上面去就是回弹，掉到它下面就是还没到 —— 不管手里是贝塞尔还是弹簧，
+      // 只要能给出 t→进度 的采样函数就能画，所以这里接的是一个 sampler 而不是四个滑块值。
+      const curveBox = sample => {
+        const X = x => 6 + x * 108;
+        // 纵向把整个可调范围（−0.5 ~ 2.0）都画进去，调到极限也不会被裁掉
+        const Y = y => 58 - ((y + 0.5) / 2.5) * 52;
+        let path = '';
+        for (let i = 0; i <= 40; i += 1) {
+          const t = i / 40;
+          path += (i ? 'L' : 'M') + X(t).toFixed(1) + ' ' + Y(sample(t)).toFixed(1);
+        }
+        return h('svg', {
+          width: '120',
+          height: '64',
+          viewBox: '0 0 120 64',
+          style: { display: 'block', flex: '0 0 auto' },
+        }, [
+          h('line', { x1: 6, y1: Y(0), x2: 114, y2: Y(0), stroke: 'rgba(128,128,128,.35)', 'stroke-width': '1' }),
+          h('line', { x1: 6, y1: Y(1), x2: 114, y2: Y(1), stroke: 'rgba(128,128,128,.3)', 'stroke-width': '1', 'stroke-dasharray': '3 3' }),
+          h('path', { d: path, fill: 'none', stroke: ACCENT, 'stroke-width': '2', 'stroke-linecap': 'round' }),
+        ]);
+      };
+      const easeCurve = () => {
+        const g = (v, d) => Math.max(0, Math.min(100, Number.isFinite(Number(v)) ? Number(v) : d)) / 100;
+        const gy = (v, d) => Math.max(-50, Math.min(200, Number.isFinite(Number(v)) ? Number(v) : d)) / 100;
+        const x1 = g(draft.easeX1, 22);
+        const y1 = gy(draft.easeY1, 61);
+        const x2 = g(draft.easeX2, 36);
+        const y2 = gy(draft.easeY2, 100);
+        return curveBox(t => {
+          const u = 1 - t;
+          return 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t;
+        });
+      };
+
+      // 弹簧预览：和 window.js 里同一套闭式解（公式与理由写在那儿），这里只负责画。
+      // 时间轴同样按"自然收敛时间"归一化，所以曲线右端一定落在 1，和真的 CSS 曲线一致。
+      const springPrev = (() => {
+        const k = Math.max(40, Math.min(400, Number(draft.springK) || 180));
+        const z = Math.max(0.35, Math.min(1.6, (Number(draft.springZ) || 80) / 100));
+        const w0 = Math.sqrt(k);
+        const x = t => {
+          if (z < 0.999) {
+            const wd = w0 * Math.sqrt(1 - z * z);
+            return 1 - Math.exp(-z * w0 * t) * (Math.cos(wd * t) + (z * w0 / wd) * Math.sin(wd * t));
+          }
+          if (z <= 1.001) return 1 - Math.exp(-w0 * t) * (1 + w0 * t);
+          const r = Math.sqrt(z * z - 1);
+          const a = -w0 * (z - r);
+          const b = -w0 * (z + r);
+          return 1 + (-(z + r) / (2 * r)) * Math.exp(a * t) + ((z - r) / (2 * r)) * Math.exp(b * t);
+        };
+        let T = 0.12;
+        {
+          // 和 window.js 同一套：包络衰减到 0.4% 的时间，闭式；过阻尼走慢的那个实根
+          const lam = z < 1 ? z * w0 : w0 * (z - Math.sqrt(z * z - 1));
+          T = 5.5 / Math.max(0.5, lam);
+        }
+        return {
+          sample: t => x(t * T),
+          ms: Math.max(160, Math.min(1150, Math.round(T * 1000))),
+        };
+      })();
+
       const field = (text, control, hint) =>
         tag(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, [
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' } }, [
@@ -537,6 +730,143 @@ export function activate(ctx) {
             control,
           ]),
         ]), text + ' ' + (hint || ''));
+
+      // 从属项：左侧一条细线 + 缩进，让人一眼看出它属于上面那个开关
+      const indent = node => {
+        if (!node) return node;
+        const wrap = h('div', {
+          style: {
+            paddingLeft: '14px',
+            marginLeft: '2px',
+            borderLeft: '2px solid rgba(128,128,128,.22)',
+          },
+        }, [node]);
+        if (node.__lsText) wrap.__lsText = node.__lsText;
+        return wrap;
+      };
+      const subField = (text, control, hint) => indent(field(text, control, hint));
+
+      // 组内小标题：和 groupTitle 不是一回事 —— groupTitle 会开一个**新的折叠分组**
+      // （自带右上角三角、和「窗口」「歌词」平级），组内想再分一小段只能用这个。
+      // 缩进 + 左侧细线和 subField 对齐，看起来才属于上面的开关。
+      const subTitle = text => {
+        const node = h('div', {
+          style: {
+            paddingLeft: '14px',
+            marginLeft: '2px',
+            borderLeft: '2px solid rgba(128,128,128,.22)',
+            fontSize: '12px',
+            fontWeight: '600',
+            opacity: '.75',
+            letterSpacing: '.02em',
+          },
+        }, text);
+        node.__lsText = String(text).toLowerCase();
+        return node;
+      };
+
+      // —— 背景叠层顺序 ——
+      // 数组越靠后 = 画得越晚 = 越在上层。和 window.js 里的 BG_KEYS 保持一致。
+      const BG_KEYS = ['cover', 'glow', 'side', 'grain'];
+      const BG_LABELS = { cover: '背景封面', glow: '频谱光晕', side: '侧光', grain: '颗粒噪点' };
+      const bgOrderList = () => {
+        const raw = draft.bgOrder;
+        const arr = (Array.isArray(raw) ? raw : []).filter(k => BG_KEYS.indexOf(k) >= 0);
+        BG_KEYS.forEach(k => { if (arr.indexOf(k) < 0) arr.push(k); });
+        return arr;
+      };
+      // 对应开关没打开就不在列表里出现，省得对着一个根本不存在的东西调顺序
+      const layerOn = key => {
+        if (key === 'cover') return !!draft.bgCover;
+        if (key === 'glow') return !!draft.bgGlow;
+        if (key === 'side') return !!draft.sideBars;
+        if (key === 'grain') return (!!draft.bgGlow || !!draft.sideBars) && draft.grain !== false;
+        return false;
+      };
+      const visibleOrder = () => bgOrderList().filter(layerOn);
+      const opOf = key => {
+        const o = draft.layerOpacity;
+        const v = o && typeof o === 'object' ? Number(o[key]) : 100;
+        return Math.max(0, Math.min(100, Number.isFinite(v) ? v : 100));
+      };
+      const setOp = (key, v) => {
+        draft.layerOpacity = { ...(draft.layerOpacity || {}), [key]: v };
+        queueSave();
+      };
+      // 只和"下一个可见层"换位：中间那些没打开的层位置不变，视觉上就是上移/下移一格
+      const moveLayer = (key, dir) => {
+        const vis = visibleOrder();
+        const i = vis.indexOf(key);
+        const j = i + dir;
+        if (i < 0 || j < 0 || j >= vis.length) return;
+        const arr = bgOrderList().slice();
+        const a = arr.indexOf(key);
+        const b = arr.indexOf(vis[j]);
+        if (a < 0 || b < 0) return;
+        arr[a] = vis[j];
+        arr[b] = key;
+        draft.bgOrder = arr;
+        queueSave();
+      };
+      const orderBlock = () => {
+        const list = visibleOrder();
+        if (!list.length) {
+          return tag(h('div', { style: { fontSize: '11px', opacity: '.5' } },
+            '（上面几个开关都关着，没有可排序的图层）'), '图层顺序 空');
+        }
+        const arrow = (glyph, disabled, onClick) =>
+          h('button', {
+            type: 'button',
+            disabled,
+            onClick,
+            style: {
+              width: '26px',
+              height: '22px',
+              borderRadius: '6px',
+              cursor: disabled ? 'default' : 'pointer',
+              font: 'inherit',
+              fontSize: '11px',
+              lineHeight: '1',
+              border: '1px solid ' + (disabled ? 'rgba(128,128,128,.18)' : 'rgba(128,128,128,.4)'),
+              background: 'transparent',
+              color: disabled ? 'rgba(128,128,128,.35)' : 'inherit',
+            },
+          }, glyph);
+        return tag(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
+          list.map((key, i) =>
+            h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: '5px' } }, [
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                h('span', {
+                  style: { width: '16px', fontSize: '11px', opacity: '.4', fontVariantNumeric: 'tabular-nums' },
+                }, String(i + 1)),
+                h('span', { style: { flex: '1 1 auto', fontSize: '12.5px' } }, BG_LABELS[key] || key),
+                arrow('↑', i === 0, () => moveLayer(key, -1)),
+                arrow('↓', i === list.length - 1, () => moveLayer(key, 1)),
+              ]),
+              // 每层自己的不透明度：封面是实图，压在光晕上面就只能靠这个透出来
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingLeft: '24px' } }, [
+                h('input', {
+                  type: 'range',
+                  min: 0,
+                  max: 100,
+                  step: 5,
+                  value: opOf(key),
+                  style: { width: '112px', accentColor: ACCENT },
+                  onInput: event => setOp(key, Number(event.target.value)),
+                }),
+                h('span', {
+                  style: {
+                    minWidth: '36px',
+                    textAlign: 'right',
+                    fontSize: '11px',
+                    opacity: '.6',
+                    fontVariantNumeric: 'tabular-nums',
+                  },
+                }, opOf(key) + '%'),
+              ]),
+            ]),
+          )), '图层顺序 背景封面 频谱光晕 侧光 颗粒噪点 不透明度');
+      };
 
       const divider = () => h('div', { style: { height: '1px', background: 'rgba(128,128,128,.2)' } });
 
@@ -835,7 +1165,9 @@ export function activate(ctx) {
               style: { opacity: '.7', lineHeight: '1.5' },
             }, health.chars.has
               ? '当前歌曲：有逐字时间轴'
-              : '当前歌曲：没有逐字时间轴 — 逐字样式（渐变/描边/跳字）不会生效')
+              : (draft.charMode === 'always'
+                ? '当前歌曲：没有逐字时间轴 — 已按「始终」模式均分模拟逐字'
+                : '当前歌曲：没有逐字时间轴 — 逐字样式（渐变/描边/跳字）不会生效'))
             : h('div', { style: { opacity: '.45' } }, '逐字检测：等待播放'),
         ]), '运行状态 异常 自检 逐字 时间轴');
 
@@ -992,9 +1324,12 @@ export function activate(ctx) {
       return () => {
         const style = String(draft.spectrumStyle || 'wave');
         const sideStyle = String(draft.sideMode || 'ticks');
-        const custom = !draft.followAccent;
+        const custom = draft.playedColorMode === 'custom';
         const showSpectrum = style !== 'off';
         const showSide = !!draft.sideBars;
+
+        // 3D 三个轴都有正负，显示成 +15° / −15°，比单纯的 15° 更容易看出方向
+        const degFmt = v => (v > 0 ? '+' : '') + v + '°';
 
         const items = [
           groupTitle('预设'),
@@ -1005,42 +1340,169 @@ export function activate(ctx) {
           toggle('windowEdit', '编辑窗口', '开启后顶部出现拖拽条、右下出现缩放手柄；关闭时窗口锁定'),
           toggle('bgGlow', '频谱光晕', '把频谱的形状投到背景：低频在左、高频在右，能量越强那一段光越高'),
           draft.bgGlow
-            ? field('光晕形式', segment('glowStyle', [
+            ? subField('光晕形式', segment('glowStyle', [
               { label: '投影', value: 'field' },
               { label: '极光', value: 'aurora' },
               { label: '对撞', value: 'collide' },
             ]), '投影=频谱形状铺到背景；极光=色块缓慢游动；对撞=两侧色块向中间漫延')
             : null,
-          draft.bgGlow ? field('光晕强度', slider('bgGlowStrength', 10, 100, 5, v => v + '%')) : null,
+          draft.bgGlow ? subField('光晕强度', slider('bgGlowStrength', 10, 100, 5, v => v + '%')) : null,
           draft.bgGlow || draft.sideBars
             ? toggle('grain', '颗粒抖动', '给大面积光晕叠一层极细噪点，消除色阶断层导致的"一圈一圈"')
             : null,
           (draft.bgGlow || draft.sideBars) && draft.grain !== false
-            ? field('颗粒强度', slider('grainAmount', 0, 100, 5, v => v + '%'))
+            ? subField('颗粒强度', slider('grainAmount', 0, 100, 5, v => v + '%'))
             : null,
           toggle('cornerCover', '角标封面', '左上角显示一张常驻专辑封面'),
-          draft.cornerCover ? field('角标尺寸', slider('cornerCoverSize', 28, 96, 2, v => v + 'px')) : null,
+          draft.cornerCover ? subField('角标尺寸', slider('cornerCoverSize', 28, 96, 2, v => v + 'px')) : null,
+          toggle('coverStage', '主界面专辑图', '开启时主界面显示一张专辑图'),
+          draft.coverStage
+            ? subField('封面栏宽', slider('coverStageCol', 28, 62, 2, v => v + '%'), '占窗口宽度的比例，歌词用剩下的那部分')
+            : null,
+          draft.coverStage
+            ? subField('圆的大小', slider('coverStageSize', 40, 100, 2, v => v + '%'), '取「栏宽」和「可用高度」里较小的那个的百分比')
+            : null,
+          draft.coverStage
+            ? toggle('coverStageSpin', '播放时旋转', '暂停时停在当前角度，继续播放是从那里接着转，不跳回起点')
+            : null,
+          draft.coverStage && draft.coverStageSpin !== false
+            ? subField('转一圈', slider('coverStageSpinMs', 6000, 60000, 1000, v => (v / 1000).toFixed(0) + ' s'))
+            : null,
           toggle('bootFade', '启动淡入', '插件加载时窗口从透明放大浮现'),
-          field('背景不透明度', slider('bgOpacity', 0, 90, 2, v => v + '%')),
+          field('背景不透明度', slider('bgOpacity', 0, 100, 2, v => v + '%'), '100% 完全不透，适合纯色底；0 = 完全透明只剩字'),
           toggle('bgCover', '背景显示专辑封面', '自动模糊并压暗，保证歌词可读'),
-          draft.bgCover ? field('封面模糊', slider('bgCoverBlur', 0, 40, 2, v => v + 'px')) : null,
-          draft.bgCover ? field('封面暗度', slider('bgCoverDim', 0, 90, 2, v => v + '%'), '越高文字越清楚') : null,
-          field('歌词字号', slider('fontSizeRatio', 12, 24, 1, v => '1/' + v), '数值越大字越小，按窗口宽度换算'),
-          field('标题字号', slider('metaSize', 8, 22, 1, v => v + 'px'), '歌名与底部时间的字号'),
+          draft.bgCover ? subField('封面模糊', slider('bgCoverBlur', 0, 40, 2, v => v + 'px')) : null,
+          draft.bgCover ? subField('封面暗度', slider('bgCoverDim', 0, 90, 2, v => v + '%'), '越高文字越清楚') : null,
+          toggle('metaShow', '显示标题', '左上角常驻歌名 · 歌手，右侧播放状态；关掉后歌词可以用满整个高度'),
+          draft.metaShow === false ? null : subField('标题字号', slider('metaSize', 8, 22, 1, v => v + 'px'), '歌名与底部时间的字号'),
 
           groupTitle('歌词'),
           toggle('idleCover', '暂停时显示封面', '暂停超过设定时间后，歌词淡出、中央显示专辑封面'),
-          draft.idleCover ? field('等待时间', slider('idleDelay', 2, 60, 1, v => v + ' 秒')) : null,
+          draft.idleCover ? subField('等待时间', slider('idleDelay', 2, 60, 1, v => v + ' 秒')) : null,
+          toggle('interludeShow', '间奏省略号', '两句之间隔了很久时，在中间空出一行点三个点，提示"不是卡住，是在等"'),
+          draft.interludeShow !== false
+            ? subField('间隔阈值', slider('interludeGap', 3, 20, 1, v => '≥ ' + v + ' 秒'), '间隔超过这个时长才显示')
+            : null,
+          draft.interludeShow !== false
+            ? subField('点大小', slider('interludeSize', 8, 40, 2, v => v + '%'), '按当前行字号的百分比。太小会和背景混在一起，20–28 之间最稳')
+            : null,
+          draft.interludeShow !== false
+            ? subField('空档高度', slider('interludeHold', 0, 120, 5, v => (v ? v + '% 行高' : '最窄')), '三个点独占的那一行有多高。它会把下一句往下推开，顺便躲开当前句的译文；0 就是最窄（只留点本身的高度）')
+            : null,
           toggle('lineEnter', '换行入场', '新的一句从下方浮起并聚焦，可关掉对比效果'),
-          draft.lineEnter ? field('入场幅度', slider('lineEnterAmt', 8, 60, 2, v => v + 'px')) : null,
+          draft.lineEnter ? subField('入场幅度', slider('lineEnterAmt', 8, 60, 2, v => v + 'px')) : null,
           toggle('breath', '节拍呼吸', '当前行随低频轻微缩放，整屏更"活"'),
-          draft.breath ? field('呼吸幅度', slider('breathAmt', 5, 40, 1, v => (v / 10).toFixed(1) + '%')) : null,
-          draft.breath ? toggle('breathBg', '背景图同步缩放', '专辑封面背景也跟着起伏，幅度约为文字的 1.8 倍') : null,
+          draft.breath ? subField('呼吸幅度', slider('breathAmt', 5, 40, 1, v => (v / 10).toFixed(1) + '%')) : null,
+          draft.breath ? indent(toggle('breathBg', '背景图同步缩放', '专辑封面背景也跟着起伏，幅度约为文字的 1.8 倍') ) : null,
+          toggle('floatOn', '浮动动画', '整句轻轻上下漂浮，像水面上的字；每行相位错开，不会整屏一起动'),
+          draft.floatOn
+            ? subField('浮动幅度', slider('floatAmt', 1, 16, 1, v => v + 'px'))
+            : null,
+          draft.floatOn
+            ? subField('浮动周期', slider('floatMs', 800, 8000, 100, v => (v / 1000).toFixed(1) + ' s'), '一次完整的上下往返要多久')
+            : null,
+          toggle('fanOn', '扇形歌词', '整块歌词像一把打开的折扇：当前行是中线，越远的行倾角越大，同一侧收拢、另一侧散开'),
+          draft.fanOn
+            ? subField('扇形角度', slider('fanAngle', 5, 45, 1, v => v + '°'), '最远那一行的倾角，按离当前行的距离线性递增，当前行永远是平的。角度调大时行距会自动撑开，不会叠字')
+            : null,
+          draft.fanOn
+            ? subField('圆弧强度', slider('fanArc', 0, 200, 5, v => v + '%'), '滚动时整块沿圆弧横向摆动的幅度。0% 是纯倾斜（轨迹为直线），越大越像一整个圆在转；超过 120% 会摆得比较夸张')
+            : null,
+          draft.fanOn && !draft.d3On
+            ? subField('3D 纵深', slider('fanTilt', 0, 100, 5, v => (v ? v + '%' : '关')), '把整块当成一根横躺的圆筒：越远的行微微向后倒，产生近大远小的立体感。和扇形叠加使用，0% 为关闭（开了「3D 歌词」后这个轴由那边接管）')
+            : null,
           field('对齐', segment('lyricAlign', [
             { label: '居中', value: 'center' },
             { label: '左对齐', value: 'left' },
           ])),
           field('行距', slider('lineGap', 85, 135, 5, v => (v / 100).toFixed(2) + '×'), '相对字号的行间距，字体不同可以微调'),
+          field('歌词字号', slider('fontSizeRatio', 12, 24, 1, v => '1/' + v), '数值越大字越小，按窗口宽度换算'),
+          field('布局', segment('layoutMode', [
+            { label: '连续', value: 'continuous' },
+            { label: '固定行槽', value: 'fixed' },
+          ]), '连续=随播放滚动；固定=播放行钉在槽位上，视线更稳'),
+          field('方向', segment('lyricDir', [
+            { label: '下往上', value: 'up' },
+            { label: '上往下', value: 'down' },
+          ]), '下一句从哪边来：下往上 = 新的一句从下面推上来（常见）；上往下 = 从上面落下来。3D / 扇形 / 逐行位移会跟着一起镜像'),
+          draft.layoutMode === 'fixed' ? subField('行槽数', slider('fixedRows', 3, 9, 2, v => v + ' 行')) : null,
+          draft.layoutMode === 'fixed'
+            ? subField('播放行位置', slider('fixedRowPos', 1, 9, 1, v => '第 ' + v + ' 行'), '超出槽位范围会按边界处理')
+            : null,
+          field('滚动缓动', segment('scrollEase', [
+            { label: '弹簧', value: 'spring' },
+            { label: '缓出', value: 'out' },
+            { label: '线性', value: 'linear' },
+            { label: '缓入', value: 'in' },
+            { label: '双缓', value: 'inout' },
+            { label: '急停', value: 'sharp' },
+            { label: '弹性', value: 'elastic' },
+            { label: '自定义', value: 'custom' },
+          ]), '换行时整排移动的曲线。弹簧是物理解：刚度管软硬、阻尼管会不会过冲，两个数调完就不用管了；其余几条是手调曲线'),
+          draft.scrollEase === 'spring'
+            ? indent(h('div', { style: { display: 'flex', gap: '14px', alignItems: 'flex-start', flexWrap: 'wrap' } }, [
+              h('div', { style: { flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '190px' } }, [
+                field('刚度', slider('springK', 60, 400, 10, v => String(v)), '越大越硬也越快：' + springPrev.ms + ' ms 收干净。120 偏软糯，180 是默认，280 偏利落'),
+                field('阻尼', slider('springZ', 50, 160, 5, v => (v / 100).toFixed(2)), '1.00 不过冲、收得最干净；小于 1 会冲过头再荡回来（0.80 约过冲 1.5%，0.55 约 12%）'),
+              ]),
+              curveBox(springPrev.sample),
+            ]))
+            : null,
+          draft.scrollEase === 'spring'
+            ? indent(h('div', { style: { fontSize: '12px', opacity: '.6', padding: '2px 0 6px' } },
+              '弹簧接管时长：' + springPrev.ms + ' ms（刚度决定）。前进和回退共用这一个，因为曲线归一化之后刚度就是时间尺度'))
+            : null,
+          draft.scrollEase === 'spring'
+            ? null
+            : subField('前进时长', slider('scrollDurUp', 120, 1200, 20, v => v + ' ms'),
+              draft.lyricDir === 'down' ? '唱到下一句、整排往下走的时间' : '唱到下一句、整排往上走的时间'),
+          draft.scrollEase === 'spring'
+            ? null
+            : subField('回退时长', slider('scrollDurDown', 120, 1200, 20, v => v + ' ms'), '往回退（或滚轮往回拨）的时间，一般给长一点更稳'),
+          draft.scrollEase === 'custom'
+            ? indent(h('div', { style: { display: 'flex', gap: '14px', alignItems: 'flex-start', flexWrap: 'wrap' } }, [
+              h('div', { style: { flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '190px' } }, [
+                field('点 1 · X', slider('easeX1', 0, 100, 1, v => (v / 100).toFixed(2))),
+                field('点 1 · Y', slider('easeY1', -50, 200, 5, v => (v / 100).toFixed(2))),
+                field('点 2 · X', slider('easeX2', 0, 100, 1, v => (v / 100).toFixed(2))),
+                field('点 2 · Y', slider('easeY2', -50, 200, 5, v => (v / 100).toFixed(2))),
+              ]),
+              easeCurve(),
+            ]))
+            : null,
+          subField('前进时长', slider('scrollDurUp', 120, 1200, 20, v => v + ' ms'),
+            draft.lyricDir === 'down' ? '唱到下一句、整排往下走的时间' : '唱到下一句、整排往上走的时间'),
+          subField('回退时长', slider('scrollDurDown', 120, 1200, 20, v => v + ' ms'), '往回退（或滚轮往回拨）的时间，一般给长一点更稳'),
+          // ④ 触发层：控制"什么时候开始走"。默认是"下一句开唱那一刻才开始滑"，
+          // 所以边唱边滑；下面两个开关把发车点往前挪。
+          toggle('scrollDepartLast', '唱完最后一个字才走', '发车点从"下一句开唱"提前到"这一句最后一个字收尾"：用逐字时间轴的最后时刻，没有逐字数据就按字数估。唱完就动，留白期间画面已经稳了'),
+          toggle('scrollSync', '自适应落位', '按"离下一句开唱还剩多少毫秒"反推起点，保证整排最后一格正好压在开唱那一刻。不同 BPM、不同曲风都不用手动调时长'),
+          draft.scrollSync
+            ? indent(h('div', { style: { fontSize: '12px', opacity: '.6', padding: '2px 0 6px' } },
+              '自适应落位已接管发车时刻：滚动延迟并进了提前量，这里不再单独生效'))
+            : subField('滚动延迟', slider('scrollDelay', 0, 400, 10, v => (v ? v + ' ms' : '无')),
+              draft.scrollDepartLast
+                ? '最后一个字唱完后再等这么久才动。设 0 就是字一收尾立刻起步'
+                : '换行后再等一会儿才动，配合逐字高亮会有"唱完才走"的呼吸感'),
+          // 错峰：整排同时动 = 一块铁板平移；按行给延迟之后，中间那句先走、
+          // 上下两侧顺着跟上，就有了"波浪推进"的层次。步长按行给，换字号不用重调。
+          field('错峰', slider('scrollStagger', 0, 160, 5, v => (v ? v + ' ms/行' : '同时动')), '每远一行晚多少毫秒起步。0 = 整排刚性平移；30–60 之间最像波浪，再往上就一行一行掉下来了'),
+          draft.scrollStagger > 0
+            ? indent(toggle('scrollStaggerRev', '远端先动', '反过来：最边上那行先起步，当前行最后一格落位。适合配「上往下」做逐层落下的感觉'))
+            : null,
+          // 换行脉冲：这不是「从 A 过渡到 B」，而是一次「去而复返」的包络 ——
+          // CSS transition 只能表达两端之间的插值，回不到原点，所以由时间戳驱动、
+          // 每帧按 env 曲线求值（32% 处冲到峰值，再平滑落回 0）。
+          toggle('pulseOn', '换行脉冲', '换行那一下整块做一次呼吸：往前推一点、微微放大、带一点速度模糊，再顺着换行方向侧摆一下'),
+          draft.pulseOn
+            ? indent(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } }, [
+              field('脉冲时长', slider('pulseMs', 120, 1200, 20, v => v + ' ms'), '从起步到彻底归零要多久。160–240 是「轻轻一颤」，400 以上能看清推拉全过程'),
+              field('缩放', slider('pulseScale', 0, 8, 1, v => (v ? '+' + (v / 100).toFixed(2) + '×' : '关')), '峰值时整体放大多少。1.5% 已经能感觉到镜头轻微推进，超过 4% 会晕'),
+              field('速度模糊', slider('pulseBlur', 0, 8, 1, v => (v ? v + ' px' : '关')), '只模糊换行那一瞬，静止时永远清晰。快节奏的歌给 2–3 px 很明显'),
+              field('前后推进', slider('pulseZ', -120, 160, 10, v => (v ? v + ' px' : '关')), '正值往前推（变大变近），负值往后缩。要靠「3D 歌词」或本项自身撑起透视才看得出纵深'),
+              field('横向弧摆', slider('pulseSway', -80, 80, 5, v => (v ? v + ' px' : '关')), '换行时整排左右荡一下的距离。换行方向会自动决定往哪边荡，不用手动调正负'),
+            ]))
+            : null,
           field('字体', segment('fontFamily', [
             { label: '默认', value: 'system' },
             { label: '黑体', value: 'yahei' },
@@ -1053,79 +1515,271 @@ export function activate(ctx) {
             { label: '仅当前行', value: 'cur' },
             { label: '全部', value: 'all' },
           ])),
+          draft.transMode !== 'off'
+            ? subField('翻译字号', slider('transScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
+            : null,
+          draft.transMode !== 'off'
+            ? subField('翻译透明度', slider('transOpacity', 10, 100, 5, v => v + '%'))
+            : null,
+          draft.transMode !== 'off' || draft.romaMode !== 'off'
+            ? subField('副行留白', slider('subGap', 0, 80, 2, v => (v ? v + '%' : '无')), '带翻译/罗马音的行下方额外留出的空隙（按字号百分比）。觉得译文贴着下一句太近就调大')
+            : null,
           field('罗马音', segment('romaMode', [
             { label: '不显示', value: 'off' },
             { label: '仅当前行', value: 'cur' },
             { label: '全部', value: 'all' },
           ])),
-          field('逐字样式', segment('charStyle', [
+          draft.romaMode !== 'off'
+            ? subField('罗马音字号', slider('romaScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
+            : null,
+          draft.romaMode !== 'off'
+            ? subField('罗马音透明度', slider('romaOpacity', 10, 100, 5, v => v + '%'))
+            : null,
+          field('逐字模式', segment('charMode', [
+            { label: '自动', value: 'auto' },
+            { label: '始终', value: 'always' },
+            { label: '关闭', value: 'never' },
+          ]), '自动=这首歌有逐字时间轴才逐字；始终=没有也按整句时长均分切开；关闭=整句一起推进'),
+          draft.charMode === 'never' ? null : subField('逐字样式', segment('charStyle', [
             { label: '渐变', value: 'fill' },
             { label: '描边', value: 'stroke' },
             { label: '跳字', value: 'jump' },
           ]), '当前唱到的字：渐变填充 / 描边扫过 / 上浮'),
-          draft.charStyle === 'jump' ? field('上浮幅度', slider('charJump', 1, 24, 1, v => v + 'px')) : null,
+          draft.charMode !== 'never' && draft.charStyle === 'jump' ? subField('上浮幅度', slider('charJump', 1, 24, 1, v => v + 'px')) : null,
+          field('当前行辉光', segment('lineGlow', [
+            { label: '整句', value: 'line' },
+            { label: '逐字', value: 'char' },
+            { label: '关闭', value: 'off' },
+          ]), '整句=当前句背后铺一层模糊光；逐字=只有正在唱的字发光'),
+          field('发光范围', segment('glowScope', [
+            { label: '仅当前字', value: 'note' },
+            { label: '行首到当前字', value: 'sweep' },
+          ]), '拖尾=从行首一路亮过来，唱过的字按时间渐暗，像一条彗尾'),
+          draft.glowScope === 'sweep'
+            ? toggle('glowKeep', '唱完保持常亮', '勾上后唱过的字不再变暗，整行一路亮着；「拖尾长度」就不起作用了')
+            : null,
+          draft.glowScope === 'sweep' && draft.glowKeep !== true
+            ? subField('拖尾长度', slider('glowTail', 200, 4000, 100, v => (v / 1000).toFixed(1) + ' s'),
+              '一个字唱完后，光从最亮退到基本看不见要多久。调大 = 尾巴更长')
+            : null,
+          toggle('glowAuto', '发光自动调节', '字数多的句子自动收敛（整行一起亮容易糊），低频强的时候略微加亮'),
+          toggle('longGlow', '长音发光', '唱到较长的字时发光并轻微放大，跟着字一起"拖"出去'),
+          draft.longGlow !== false
+            ? subField('触发时长', slider('longGlowMin', 300, 1500, 50, v => v + ' ms'), '这个字本身的时长超过它才发光')
+            : null,
+          draft.longGlow !== false
+            ? subField('发光强度', slider('longGlowAmt', 10, 100, 5, v => v + '%'))
+            : null,
+          draft.longGlow !== false
+            ? subField('放大强度', slider('longScale', 0, 20, 1, v => v + '%'), '0 = 只发光不放大')
+            : null,
           field('文字描边', slider('charOutline', 0, 100, 5, v => v + '%'), '亮封面、亮背景下把字压清楚'),
           field('文字投影', slider('charShadow', 0, 100, 5, v => v + '%'), '字后加一层暗影，跟背景拉开距离'),
           field('当前行底条', slider('curPlate', 0, 100, 5, v => v + '%'), '只给正在唱的那一句加一条暗底'),
-          toggle('focusBlur', '失去焦点时模糊', '鼠标移出窗口后，当前句以外的歌词做景深虚化'),
+          field('非当前行模糊', slider('rowBlur', 0, 100, 5, v => (v ? v + '%' : '关闭')), '按距离给当前句以外的歌词做景深，鼠标在不在窗口里都生效'),
+          toggle('focusBlur', '失去焦点时模糊', '鼠标移出窗口后，在景深基础上再加一层虚化'),
           draft.focusBlur !== false
-            ? field('模糊程度', slider('focusBlurAmt', 0, 100, 5, v => v + '%'), '0 基本不虚，100 最虚')
+            ? subField('模糊程度', slider('focusBlurAmt', 0, 100, 5, v => v + '%'), '0 基本不虚，100 最虚')
             : null,
-          toggle('followAccent', '跟随封面主色', custom ? '色板已生效' : '关闭后可用下面的色板自定义'),
-          custom ? field('已唱颜色', colorPicker('lyricColor')) : null,
-          custom ? field('未唱颜色', colorPicker('ghostColor')) : null,
-          custom ? field('逐字高光', colorPicker('tipColor'), '扫过字间那道亮边') : null,
-          custom ? field('渐变顶色', colorPicker('sheenColor'), '已唱文字上沿的颜色') : null,
+          field('已唱颜色', segment('playedColorMode', [
+            { label: '封面色', value: 'accent' },
+            { label: '灰阶', value: 'gray' },
+            { label: '自定义', value: 'custom' },
+          ]), '封面色=跟专辑封面主色；灰阶=白/黑自适应'),
+          draft.playedColorMode === 'custom' ? subField('已唱色值', colorPicker('lyricColor')) : null,
+          draft.playedColorMode === 'custom' ? subField('逐字高光', colorPicker('tipColor'), '扫过字间那道亮边') : null,
+          draft.playedColorMode === 'custom' ? subField('渐变顶色', colorPicker('sheenColor'), '已唱文字上沿的颜色') : null,
+          field('未唱颜色', segment('ghostColorMode', [
+            { label: '封面色', value: 'accent' },
+            { label: '灰阶', value: 'gray' },
+            { label: '自定义', value: 'custom' },
+          ])),
+          draft.ghostColorMode === 'custom' ? subField('未唱色值', colorPicker('ghostColor')) : null,
+          field('描边颜色', segment('strokeColorMode', [
+            { label: '深色', value: 'dark' },
+            { label: '浅色', value: 'light' },
+            { label: '自定义', value: 'custom' },
+          ]), '文字描边用的颜色，亮/暗背景各取所需'),
+          draft.strokeColorMode === 'custom' ? subField('描边色值', colorPicker('strokeColor')) : null,
+
+          groupTitle('3D 歌词'),
+          toggle('d3On', '3D 歌词', '把歌词放进三维空间里看'),
+          subTitle('X 轴 · 俯仰 / 圆筒'),
+          draft.d3On
+            ? subField('X 基准', slider('d3Xb', -60, 60, 1, degFmt), '所有行一起俯仰：正值后仰、负值前倾')
+            : null,
+          draft.d3On
+            ? subField('X 远近差', slider('d3Xg', -45, 45, 1, degFmt), '每远一行再增减俯仰角：负值鼓向你，正值凹进去')
+            : null,
+          // 只跟 X 轴有关（算的就是「这一行俯仰 θ 之后该退多深」），所以跟着 X 住
+          draft.d3On
+            ? subField('圆柱进深', slider('d3Depth', 0, 200, 5, v => (v ? v + '%' : '只转不进')), '转过去之后同时往屏幕里退多少，100% = 精确贴合圆筒')
+            : null,
+          subTitle('Y 轴 · 侧转'),
+          draft.d3On
+            ? subField('Y 基准', slider('d3Yb', -90, 90, 1, degFmt), '所有行一起朝侧面转')
+            : null,
+          draft.d3On
+            ? subField('Y 远近差', slider('d3Yg', -45, 45, 1, degFmt), '每远一行再侧转多少，配小透视距离更明显')
+            : null,
+          subTitle('Z 轴 · 平面旋转'),
+          draft.d3On
+            ? subField('Z 基准', slider('d3Zb', -60, 60, 1, degFmt), '所有行一起在画面内倾斜')
+            : null,
+          draft.d3On
+            ? subField('Z 远近差', slider('d3Zg', -45, 45, 1, degFmt), '每远一行再歪多少，行距会自动让开')
+            : null,
+          subTitle('透视与动效'),
+          draft.d3On
+            ? subField('当前行跟随', slider('d3Cur', 0, 100, 5, v => (v ? v + '%' : '关')), '当前行吃多少基准角，0 = 永远正面朝你')
+            : null,
+          draft.d3On
+            ? subField('透视距离', slider('d3Persp', 300, 4000, 50, v => v + 'px'), '近大远小的强度：越小越夸张，越大越平')
+            : null,
+          draft.d3On
+            ? subField('视角左右', slider('d3CamX', 0, 100, 1, v => (v === 50 ? '正对' : v + '%')), '绕到左边 / 右边看整块：近端变大、远端缩进去')
+            : null,
+          draft.d3On
+            ? subField('视角上下', slider('d3CamY', 0, 100, 1, v => (v === 50 ? '正对' : v + '%')), '绕到上面 / 下面看整块（俯视 / 仰视）')
+            : null,
+          // ——— 地基：逐行参数化 ———
+          // 上面三轴的「远近差」其实已经在做「每行按距离变」，但只能变角度，而且
+          // 距离系数是写死的线性。这里把距离单独抽出来：先按曲线重分布，再同时喂给
+          // 位移 / 进深 / 缩放。于是「转多少、挪多少、退多深、缩多大」是一套可搭的参数，
+          // 弧面只是其中一种用法（螺旋、漏斗、阶梯都是同一组换数值）。
+          subTitle('每行分布'),
+          draft.d3On
+            ? field('远近分布', segment('d3Decay', [
+              { label: '线性', value: 'lin' },
+              { label: '越远越快', value: 'fast' },
+              { label: '越远越慢', value: 'slow' },
+            ]), '中间那几行怎么分份额：三种曲线的两个端点完全一样，只改中间')
+            : null,
+          draft.d3On
+            ? subField('每行位移 X', slider('d3RowX', -60, 60, 2, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不位移')), '每远一行往右挪多少，负值往左')
+            : null,
+          draft.d3On
+            ? subField('每行位移 Y', slider('d3RowY', -60, 60, 2, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不位移')), '每远一行往下挪多少，负值往上')
+            : null,
+          draft.d3On
+            ? subField('每行进深', slider('d3RowZ', -200, 200, 5, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不进退')), '每远一行沿视线挪多少：负值往屏幕里退')
+            : null,
+          draft.d3On
+            ? subField('每行缩放', slider('d3RowScale', -20, 20, 1, v => (v ? (v > 0 ? '+' : '') + v + '%' : '不缩放')), '每远一行大小变化：负值越远越小')
+            : null,
+          subTitle('光照'),
+          // 光照只靠「相对明暗」起效：正对观众的行保持原样，转开的行压暗。
+          // 所以 X/Y 角度全是 0 时拉它没有任何变化 —— 它是放大几何效果，不是独立滤镜。
+          draft.d3On
+            ? subField('光照强度', slider('d3Light', 0, 100, 5, v => (v ? v + '%' : '关')), '按每行朝向给明暗：转向光的亮、转开的暗')
+            : null,
+          draft.d3On && draft.d3Light > 0
+            ? subField('光源方向', slider('d3LightAng', -180, 180, 5, v => v + '°'), '光从哪个方位来，0 = 正上方')
+            : null,
+          // 光色只落在「转向光源的那一侧」的带色光晕上：暗侧一律只压亮度，
+          // 给暗侧染色会变成"变脏"，不是"背光"。
+          draft.d3On && draft.d3Light > 0
+            ? subField('光照颜色', colorPicker('d3LightColor'), '亮侧染上的颜色，白色 = 只分明暗')
+            : null,
+          draft.d3On
+            ? subField('自动摆动', slider('d3Auto', 0, 100, 5, v => (v ? v + '%' : '关')), '整块周期性左右扭动')
+            : null,
+          draft.d3On && draft.d3Auto > 0
+            ? subField('点头幅度', slider('d3Nod', 0, 100, 5, v => (v ? v + '%' : '无')), '叠加的上下俯仰幅度')
+            : null,
+          draft.d3On && draft.d3Auto > 0
+            ? subField('摆动周期', slider('d3AutoMs', 3000, 16000, 500, v => (v / 1000).toFixed(1) + ' s'), '一次左右往返要多久')
+            : null,
+          subTitle('整块偏移'),
+          // 三项全是纯平移：往右就是往右、往后就是往后，互不牵连。
+          // 上一版把「左右」做成挪旋转轴 —— 绕一根偏心的轴转，z 必然跟着变（z = −x·sinθ），
+          // 所以"往左挪"的同时文字会朝观众扑过来，看着很奇怪。
+          draft.d3On
+            ? subField('左右', slider('d3OffX', -400, 400, 2, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不偏移')), '整块左右平移，用来把歪到一边的歌词推回正中')
+            : null,
+          draft.d3On
+            ? subField('上下', slider('d3OffY', -300, 300, 2, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不偏移')), '整块上下平移')
+            : null,
+          draft.d3On
+            ? subField('前后', slider('d3OffZ', -400, 400, 2, v => (v ? (v > 0 ? '+' : '') + v + 'px' : '不偏移')), '整块沿视线远近：负值推远、正值拉近')
+            : null,
 
           groupTitle('频谱'),
           field('样式', segment('spectrumStyle', [
             { label: '波浪', value: 'wave' },
             { label: '柱形', value: 'bars' },
+            // 圆环是绕着主界面那个圆画的，没开专辑图就没地方画。
+            // 已经选中时也照样留着，否则关掉专辑图这一项会从选项里消失、
+            // 变成「没有一项被选中」的空控件
+            ...(draft.coverStage === true || style === 'ring'
+              ? [{ label: '圆环', value: 'ring' }]
+              : []),
             { label: '关闭', value: 'off' },
           ])),
-          showSpectrum && custom ? field('频谱颜色', colorPicker('spectrumColor')) : null,
+          showSpectrum
+            ? field('频谱颜色', segment('specColorMode', [
+              { label: '封面色', value: 'accent' },
+              { label: '自定义', value: 'custom' },
+            ]))
+            : null,
+          showSpectrum && draft.specColorMode === 'custom'
+            ? subField('频谱色值', colorPicker('spectrumColor'))
+            : null,
           showSpectrum ? field('配色', segment('spectrumColorMode', [
             { label: '单色', value: 'solid' },
             { label: '按频率渐变', value: 'rainbow' },
-          ]), '柱形按横向位置取色，波浪按各层频段取色') : null,
-          showSpectrum && draft.spectrumColorMode === 'rainbow' ? field('低频颜色', colorPicker('specLowColor')) : null,
-          showSpectrum && draft.spectrumColorMode === 'rainbow' ? field('中频颜色', colorPicker('specMidColor')) : null,
-          showSpectrum && draft.spectrumColorMode === 'rainbow' ? field('高频颜色', colorPicker('specHighColor')) : null,
-          showSpectrum && style === 'bars' ? field('柱形粗细', slider('barWidth', 1, 10, 1, v => v + 'px')) : null,
-          showSpectrum && style === 'bars' ? field('柱间距', slider('barGap', 1, 16, 1, v => v + 'px'), '柱宽+间距越小，柱子越多') : null,
-          showSpectrum && style === 'bars' ? toggle('peakCap', '峰值帽', '柱顶留一条白线缓慢下落，VU 表的经典细节') : null,
-          showSpectrum && style === 'wave' ? field('波浪层数', segment('layers', [{ label: '2 层', value: 2 }, { label: '3 层', value: 3 }])) : null,
-          showSpectrum ? field('频谱高度', slider('spectrumHeight', 6, 22, 1, v => v + '%')) : null,
-          showSpectrum ? toggle('specMirror', '频谱倒影', '把频谱镜像一层翻到上方，像放在玻璃台面上') : null,
+          ]), style === 'ring' ? '圆环按绕圈的角度取色，正上方偏低频、正下方偏高频' : '柱形按横向位置取色，波浪按各层频段取色') : null,
+          showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('低频颜色', colorPicker('specLowColor')) : null,
+          showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('中频颜色', colorPicker('specMidColor')) : null,
+          showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('高频颜色', colorPicker('specHighColor')) : null,
+          showSpectrum && (style === 'bars' || style === 'ring') ? subField(style === 'ring' ? '圆环粗细' : '柱形粗细', slider('barWidth', 1, 10, 1, v => v + 'px')) : null,
+          showSpectrum && (style === 'bars' || style === 'ring') ? subField(style === 'ring' ? '圆环间距' : '柱间距', slider('barGap', 1, 16, 1, v => v + 'px'), '柱宽+间距越小，柱子越多') : null,
+          showSpectrum && style === 'bars' ? indent(toggle('peakCap', '峰值帽', '柱顶留一条白线缓慢下落，VU 表的经典细节') ) : null,
+          showSpectrum && style === 'wave' ? subField('波浪层数', segment('layers', [{ label: '2 层', value: 2 }, { label: '3 层', value: 3 }])) : null,
+          showSpectrum
+            ? field(style === 'ring' ? '圆环长度' : '频谱高度', slider('spectrumHeight', 6, 22, 1, v => v + '%'),
+              style === 'ring' ? '柱子从圆边上往外伸多长（受栏宽和窗口高度限制，伸不出去就自动收短）' : '')
+            : null,
+          showSpectrum && style !== 'ring' ? toggle('specMirror', '频谱倒影', '把频谱镜像一层翻到上方，像放在玻璃台面上') : null,
           showSpectrum && draft.specMirror
-            ? field('倒影浓度', slider('specMirrorAmt', 10, 100, 5, v => v + '%'))
+            ? subField('倒影浓度', slider('specMirrorAmt', 10, 100, 5, v => v + '%'))
             : null,
           showSpectrum ? toggle('chorusFx', '副歌增强', '副歌段落背景光更亮、频谱略微抬高，整首歌更有起伏') : null,
           showSpectrum ? field('频谱起伏', slider('gain', 10, 200, 5, v => (v / 100).toFixed(2) + '×'), '越大对比越强（峰更尖、谷更深），越小越平越矮') : null,
           showSpectrum ? field('律动强度', slider('punch', 0, 250, 5, v => (v / 100).toFixed(2) + '×'), '0 = 只看响度；1.0 以上强化鼓点') : null,
+          showSpectrum ? field('延迟补偿', slider('specDelay', 0, 600, 10, v => (v ? v + ' ms' : '关闭')), '频谱与侧光整体滞后多少毫秒。蓝牙耳机常有 150–250ms 延迟、画面比声音早，调大就能对上（歌词不受影响）') : null,
 
           groupTitle('侧边'),
           toggle('sideBars', '显示侧边', '在左右两侧显示律动'),
-          showSide ? field('样式', segment('sideMode', [
+          showSide ? subField('样式', segment('sideMode', [
             { label: '刻度', value: 'ticks' },
             { label: '边缘光', value: 'beam' },
           ])) : null,
-          showSide && sideStyle === 'ticks' ? field('刻度数量', slider('tickCount', 8, 56, 2, v => v + ' 条')) : null,
-          showSide && sideStyle === 'ticks' ? field('刻度长度', slider('tickLen', 6, 48, 2, v => v + 'px')) : null,
-          showSide && sideStyle === 'ticks' ? field('刻度粗细', slider('barWidth', 1, 10, 1, v => v + 'px')) : null,
-          showSide && sideStyle === 'beam' ? toggle('sideCustom', '自定义边缘光颜色', draft.sideCustom ? '不再跟随频谱色' : '当前跟随频谱颜色') : null,
-          showSide && sideStyle === 'beam' && draft.sideCustom ? field('边缘光颜色', colorPicker('sideTint')) : null,
-          showSide && sideStyle === 'beam' ? field('边缘厚度', slider('sideWidth', 1, 12, 1, v => v + 'px'), '鼓点冲击时会自动变粗') : null,
-          showSide && sideStyle === 'beam' ? field('亮区长度', slider('sideLength', 60, 600, 20, v => v + 'px'), '静息时中间亮区的长度，能量满时扩展到全高') : null,
-          showSide && sideStyle === 'beam' ? field('律动灵敏度', slider('beamSpeed', 0, 100, 5, v => String(v)), '越大收放越快；越小越绵长') : null,
-          showSide && sideStyle === 'beam' && !draft.sideCustom ? field('变色速度', slider('sideHue', 0, 180, 5, v => (v === 0 ? '不变色' : String(v))), '色相滚动的快慢，越响转得越快') : null,
-          showSide && sideStyle === 'beam' ? field('辉光扩散', slider('sideGlow', 0, 40, 2, v => v + 'px'), '光向外散开的范围，越大越像氛围灯') : null,
+          showSide && sideStyle === 'ticks' ? subField('刻度数量', slider('tickCount', 8, 56, 2, v => v + ' 条')) : null,
+          showSide && sideStyle === 'ticks' ? subField('刻度长度', slider('tickLen', 6, 48, 2, v => v + 'px')) : null,
+          showSide && sideStyle === 'ticks' ? subField('刻度粗细', slider('barWidth', 1, 10, 1, v => v + 'px')) : null,
+          showSide ? subField('颜色', segment('sideColorMode', [
+            { label: '频谱色', value: 'spec' },
+            { label: '封面色', value: 'cover' },
+            { label: '自定义', value: 'custom' },
+          ]), '刻度与边缘光共用；封面色=从专辑封面取色') : null,
+          showSide && draft.sideColorMode === 'custom' ? subField('色值', colorPicker('sideTint')) : null,
+          showSide && sideStyle === 'beam' ? subField('边缘厚度', slider('sideWidth', 1, 12, 1, v => v + 'px'), '鼓点冲击时会自动变粗') : null,
+          showSide && sideStyle === 'beam' ? subField('亮区长度', slider('sideLength', 60, 600, 20, v => v + 'px'), '静息时中间亮区的长度，能量满时扩展到全高') : null,
+          showSide && sideStyle === 'beam' ? subField('律动灵敏度', slider('beamSpeed', 0, 100, 5, v => String(v)), '越大收放越快；越小越绵长') : null,
+          showSide && sideStyle === 'beam' && draft.sideColorMode !== 'custom' && draft.sideColorMode !== 'cover' ? subField('变色速度', slider('sideHue', 0, 180, 5, v => (v === 0 ? '不变色' : String(v))), '色相滚动的快慢，越响转得越快') : null,
+          showSide && sideStyle === 'beam' ? subField('辉光扩散', slider('sideGlow', 0, 40, 2, v => v + 'px'), '光向外散开的范围，越大越像氛围灯') : null,
+
+          groupTitle('图层顺序'),
+          tag(h('div', { style: { fontSize: '11px', opacity: '.5', marginBottom: '2px' } },
+            '从上到下 = 从底到顶，下面的压住上面的。↑ ↓ 调顺序，滑块是这一层的不透明度。'), '图层顺序 说明'),
+          orderBlock(),
 
           groupTitle('播放控制条'),
           toggle('ctrlShow', '显示控制条', '上一首 / 播放暂停 / 下一首'),
-          draft.ctrlShow ? field('无焦点透明度', slider('ctrlIdleOpacity', 0, 100, 5, v => v + '%'), '鼠标不在窗口时的不透明度') : null,
-          draft.ctrlShow ? field('控制条大小', slider('ctrlScale', 60, 200, 5, v => v + '%')) : null,
-          draft.ctrlShow ? toggle('ctrlEdit', '编辑位置', '开启后窗口里出现十字辅助线，拖动控制条对准中心后点保存') : null,
+          draft.ctrlShow ? subField('无焦点透明度', slider('ctrlIdleOpacity', 0, 100, 5, v => v + '%'), '鼠标不在窗口时的不透明度') : null,
+          draft.ctrlShow ? subField('控制条大小', slider('ctrlScale', 60, 200, 5, v => v + '%')) : null,
+          draft.ctrlShow ? indent(toggle('ctrlEdit', '编辑位置', '开启后窗口里出现十字辅助线，拖动控制条对准中心后点保存') ) : null,
           draft.ctrlShow
             ? h('div', { style: { display: 'flex', justifyContent: 'flex-end' } }, [
               h('button', {
