@@ -3689,6 +3689,12 @@ export function activateWindow(ctx) {
             justifyContent: 'center',
             pointerEvents: 'none',
             zIndex: '1',
+            // 暂停超时切到「封面屏」时，左边这个圆和绕它的圆环一起淡出：
+            // 那一屏本身就是一张大封面，旁边再留一个转着的小圆是重复的。
+            // 用 opacity 而不是卸载 —— 卸载会打断「飞回标题栏」那段 WAAPI，
+            // 恢复播放时还得重建一遍 DOM。
+            opacity: idleCover.value ? '0' : '1',
+            transition: 'opacity .42s ease',
           },
         }, [
           // 外层：只承接「从标题栏飞过来」的那一下（WAAPI 改它的 transform）。
@@ -4091,7 +4097,14 @@ export function activateWindow(ctx) {
         const vFade = 'linear-gradient(to top, rgba(0,0,0,.9) 0%, rgba(0,0,0,.42) 42%, rgba(0,0,0,0) 94%)';
 
         return h('div', {
-          style: { position: 'relative', height: mh + 'px' },
+          style: {
+            position: 'relative',
+            height: mh + 'px',
+            // 暂停屏保时底部频谱一起淡出：暂停之后不会再有新帧，柱子会僵在
+            // 最后一帧上，跟「封面屏」摆在一起像是没画完。高度照留，布局不跳
+            opacity: idleCover.value ? '0' : '1',
+            transition: 'opacity .42s ease',
+          },
         }, [
           mirrorOn && mirrorK > 0
             ? h('div', {

@@ -4,11 +4,31 @@
 
 把当前歌词和实时频谱做成一块可以丢到副屏、贴在桌面的浮层：词幕式排版、逐字高亮、3D 与扇形歌词、三层频谱（波形 / 柱形 / 圆环）、圆形专辑封面、边缘光与背景光晕，还有一条能直接拖的进度条和播放控制条。
 
+<img src="assets/hero.jpg" width="900" alt="圆形专辑封面 + 圆环频谱">
+
 ---
 
-## 演示
+## 预设
 
-https://github.com/user-attachments/assets/d72b90d9-f6bb-42ba-9e06-cbce99e9a744
+四套内置预设，每套都是**完整外观** —— 排版形态、配色、频谱、背景光一起换，点一下即成型。
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/preset-night-red.jpg" width="420" alt="暗夜红"><br><b>暗夜红</b> · 经典词幕：波浪 + 贴边光</td>
+    <td width="50%"><img src="assets/preset-cool-blue.jpg" width="420" alt="冷调蓝"><br><b>冷调蓝</b> · 3D 弧幕：逐行后仰 + 柱形倒影</td>
+  </tr>
+  <tr>
+    <td><img src="assets/preset-warm-gold.jpg" width="420" alt="暖金"><br><b>暖金</b> · 圆形专辑封面 + 圆环频谱</td>
+    <td><img src="assets/preset-mono-white.jpg" width="420" alt="单色白"><br><b>单色白</b> · 扇形 + 换行脉冲</td>
+  </tr>
+</table>
+
+<details>
+<summary>设置面板（长图）</summary>
+
+<img src="assets/settings.jpg" width="460" alt="设置面板">
+
+</details>
 
 ---
 
@@ -70,7 +90,7 @@ https://github.com/user-attachments/assets/d72b90d9-f6bb-42ba-9e06-cbce99e9a744
 - 播放控制条：播放/暂停、上一首/下一首、音量（带数值）、播放模式；位置可拖动、无焦点时半透明
 - 编辑窗口：控制条上一键开关拖拽条与缩放手柄，关掉后窗口锁定，不会误拖
 - 节拍呼吸、换行入场、启动淡入、点击涟漪
-- 主题预设：4 个内置（暗夜红 / 冷调蓝 / 暖金 / 单色白）+ 自建预设，支持 **JSON 导入导出**分享
+- 主题预设：4 个内置 —— 暗夜红（词幕）/ 冷调蓝（3D 弧幕）/ 暖金（圆形封面 + 圆环）/ 单色白（扇形），每套都含排版形态、配色、频谱与背景光；另有自建预设，支持 **JSON 导入导出**分享
 - 设置面板支持分组折叠与关键词搜索
 - 内置运行自检：tick 异常会保留上一帧并上报，设置里能看到运行状态和「当前歌曲有没有逐字时间轴」
 
