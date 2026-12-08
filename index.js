@@ -559,6 +559,13 @@ const PANEL_CSS = `
 .ls-back:hover,.ls-ghost:hover{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.24)}
 .ls-badge{font-size:10.5px;padding:2px 8px;border-radius:999px;white-space:nowrap;
   background:color-mix(in srgb,var(--ls-a) 22%,transparent);color:var(--ls-a)}
+/* 详情页右上角的「保存到当前预设」：有改动才出现，是这一屏唯一的主操作，所以用实心 */
+.ls-save{border:0;border-radius:999px;height:26px;padding:0 12px;font-size:11.5px;
+  font-weight:600;cursor:pointer;white-space:nowrap;background:var(--ls-a);color:#101014;
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--ls-a) 48%,transparent),
+    0 2px 10px color-mix(in srgb,var(--ls-a) 28%,transparent);transition:filter .16s}
+.ls-save:hover{filter:brightness(1.09)}
+.ls-save:active{filter:brightness(.94)}
 
 .ls-bento{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
   grid-auto-rows:minmax(0,1fr);gap:7px}
@@ -933,6 +940,9 @@ export function activate(ctx) {
         naming.mode = 'new';
         naming.id = '';
         naming.name = '预设 ' + (customPresets.length + 1);
+        // 输入框长在「预设」那一页里。在别的分组点「存为新预设」时要是不过去，
+        // 就会变成"点了没反应"—— 面板里根本没有那个框
+        view.value = '预设';
       };
       const beginRename = preset => {
         if (!preset) return;
@@ -986,6 +996,8 @@ export function activate(ctx) {
       };
 
       const isActivePreset = preset => !!preset && ui.activePresetId === preset.id;
+      // 当前选中的是不是一套「能改的」预设。内置四套是代码里的底子，只能另存新份
+      const activeCustomPreset = () => customPresets.find(item => item.id === ui.activePresetId) || null;
 
       const queueSave = () => {
         clearTimeout(timer);
@@ -998,6 +1010,25 @@ export function activate(ctx) {
             console.warn('[lyric-stage] 保存设置失败', error);
           }
         }, 300);
+      };
+
+      // 套用预设：只换外观，窗口类偏好（PRESET_SKIP）保持原样。
+      // 内置预设在 presetData() 里已经删掉了这些键，自建预设是 draftData() 出来的，
+      // 两边都齐，所以这里不用再补默认值；preset 里认不出的键（换版本删掉的）直接跳过
+      const applyPreset = preset => {
+        if (!preset) return;
+        const data = preset.data || null;
+        if (!data || typeof data !== 'object') return;
+        Object.keys(data).forEach(key => {
+          if (PRESET_SKIP.indexOf(key) >= 0) return;
+          if (!(key in DEFAULTS)) return;
+          draft[key] = cloneVal(data[key]);
+        });
+        ui.activePresetId = preset.id;
+        persistPresets();
+        // 套完就等于「跟当前预设一致」，脏标记和格子的红点要一起灭掉
+        ui.savedJson = draftJson();
+        queueSave();
       };
 
       // 值和默认值比：对象/数组（图层顺序、每层不透明度）不能只比引用
@@ -1824,6 +1855,21 @@ export function activate(ctx) {
                   + (dirty.length ? ' · 已改 ' + dirty.length + ' 项' : ' · 未改动')),
             ]),
             h('div', { class: 'ls-spacer' }),
+            // 有改动就在这儿落一次：存进当前那套自建预设；内置预设改不了，改存一份新的。
+            // 「预设」这一页自己就有「保存」胶囊，不用再叠一个
+            group.title !== '预设' && isDirty()
+              ? (() => {
+                const cur = activeCustomPreset();
+                return h('button', {
+                  type: 'button',
+                  class: 'ls-save',
+                  title: cur
+                    ? '把现在的整份外观存进「' + cur.name + '」'
+                    : '当前是内置预设，存一份新的（会先问你名字）',
+                  onClick: saveToActive,
+                }, cur ? '保存到当前预设' : '存为新预设');
+              })()
+              : null,
             // 本组改过才出现：一键把这组推回默认，不用一项一项点
             dirty.length
               ? h('button', {
