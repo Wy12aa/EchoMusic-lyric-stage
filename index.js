@@ -616,9 +616,14 @@ const PANEL_CSS = `
    不整行染色 —— 一屏十几行、改五六项全染色就变成一堵花墙，反而找不到 */
 .ls-chg{width:5px;height:5px;border-radius:50%;flex:0 0 auto;background:var(--ls-a);
   box-shadow:0 0 7px color-mix(in srgb,var(--ls-a) 65%,transparent)}
-/* 预设里的原值：跟标题并排，比标题小一号、用主题色，读起来是"预设 120"，不抢控件 */
-.ls-was{flex:0 1 auto;font-size:10.5px;line-height:1.3;white-space:nowrap;overflow:hidden;
-  text-overflow:ellipsis;max-width:130px;color:var(--ls-a);opacity:.82}
+/* 预设里的原值：跟标题并排，比标题小一号、用主题色。它同时是个按钮 ——
+   点一下把这一项退回预设值，所以悬停要给点反馈，不然没人会想到能点 */
+.ls-was{flex:0 1 auto;font-family:inherit;font-size:10.5px;line-height:1.3;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;max-width:130px;color:var(--ls-a);opacity:.82;
+  border:0;background:color-mix(in srgb,var(--ls-a) 16%,transparent);padding:1px 4px;margin:0 -2px;border-radius:6px;
+  cursor:pointer;transition:background .14s,opacity .14s}
+.ls-was:hover{opacity:1;background:color-mix(in srgb,var(--ls-a) 28%,transparent)}
+.ls-was:active{background:color-mix(in srgb,var(--ls-a) 32%,transparent)}
 .ls-d{font-size:11px;color:var(--ls-d);line-height:1.45;margin-top:2px;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .ls-indent{padding-left:11px;border-left:2px solid rgba(255,255,255,.13);margin:1px 0}
@@ -964,6 +969,16 @@ export function activate(ctx) {
         });
         return JSON.stringify(obj);
       };
+      // 退回预设：只动那些真偏离了的键，没动的保持原样（反正是同一个值）
+      const revertKeys = keys => {
+        (keys || []).forEach(key => {
+          if (!key || PRESET_SKIP.indexOf(key) >= 0) return;
+          if (!(key in DEFAULTS)) return;
+          draft[key] = baseVal(key);
+        });
+        queueSave();
+      };
+      const revertToPreset = () => revertKeys(Object.keys(DEFAULTS));
 
       const draftData = () => {
         const data = {};
@@ -1282,11 +1297,17 @@ export function activate(ctx) {
                 })
                 : null,
               label(text),
-              // 光有个点还是看不出「原来是多少」，索性把预设里的值直接写出来
+              // 光有个点还是看不出「原来是多少」，索性把预设里的值写出来；
+              // 它本身也是个按钮 —— 点一下就把这一项退回预设值
               chg.length && was
-                ? h('span', {
+                ? h('button', {
+                  type: 'button',
                   class: 'ls-was',
-                  title: '当前预设里是 ' + was + '，现在改成了别的',
+                  title: '还原成预设里的 ' + was + '（点这里）',
+                  onClick: event => {
+                    if (event && event.stopPropagation) event.stopPropagation();
+                    revertKeys(chg);
+                  },
                 }, '预设 ' + was)
                 : null,
               resetDot(keys),
@@ -1942,6 +1963,15 @@ export function activate(ctx) {
                   + (dirty.length ? ' · 偏离预设 ' + dirty.length + ' 项' : ' · 与预设一致')),
             ]),
             h('div', { class: 'ls-spacer' }),
+            // 改坏了想退回去：把偏离预设的项一次性还原成预设里的值（不是默认值）
+            group.title !== '预设' && isDirty()
+              ? h('button', {
+                type: 'button',
+                class: 'ls-ghost',
+                title: '把所有改动退回到当前预设里的值',
+                onClick: () => revertToPreset(),
+              }, '还原')
+              : null,
             // 有改动就在这儿落一次：存进当前那套自建预设；内置预设改不了，改存一份新的。
             // 「预设」这一页自己就有「保存」胶囊，不用再叠一个
             group.title !== '预设' && isDirty()
