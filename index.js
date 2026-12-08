@@ -612,6 +612,13 @@ const PANEL_CSS = `
 .ls-row-txt{min-width:0}
 .ls-tline{display:flex;align-items:center;gap:6px;min-width:0}
 .ls-t{font-size:12.5px;font-weight:600;line-height:1.35;min-width:0}
+/* 偏离了当前预设的项：标题前一个小圆点，鼠标停上去看原值。
+   不整行染色 —— 一屏十几行、改五六项全染色就变成一堵花墙，反而找不到 */
+.ls-chg{width:5px;height:5px;border-radius:50%;flex:0 0 auto;background:var(--ls-a);
+  box-shadow:0 0 7px color-mix(in srgb,var(--ls-a) 65%,transparent)}
+/* 预设里的原值：跟标题并排，比标题小一号、用主题色，读起来是"预设 120"，不抢控件 */
+.ls-was{flex:0 1 auto;font-size:10.5px;line-height:1.3;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;max-width:130px;color:var(--ls-a);opacity:.82}
 .ls-d{font-size:11px;color:var(--ls-d);line-height:1.45;margin-top:2px;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .ls-indent{padding-left:11px;border-left:2px solid rgba(255,255,255,.13);margin:1px 0}
@@ -925,19 +932,30 @@ export function activate(ctx) {
       };
       const isDirty = () => draftJson() !== baselineJson();
 
-      // 「有没有还没存进预设的改动」不能靠一个内存变量记 —— 设置弹窗一关一开，
-      // 变量就重置了，而 settings 是自动存的，于是每次重开都显示"和预设一致"，
-      // 用户就以为改动被悄悄存进预设了。改成拿当前外观跟「当前预设本该长什么样」
-      // 现算：选着自建预设就比它自己，选着内置预设就比内置那套，一个都没选就比默认值。
-      // 这样跨会话也成立，套用 / 保存之后自动变干净，不用各处去同步一个快照
+      // 当前预设「本该长什么样」：选着自建预设就按它自己，选着内置就按内置那套，
+      // 一个都没选就按默认值
+      const baselineSrc = () => {
+        const mine = activeCustomPreset();
+        if (mine && mine.data && typeof mine.data === 'object') return mine.data;
+        const builtin = BUILTIN_PRESETS.find(item => item.id === ui.activePresetId);
+        if (builtin && builtin.data) return builtin.data;
+        return DEFAULTS;
+      };
+      // 某个键在预设里的值（预设里没有这个键就退回默认值）
+      const baseVal = key => {
+        const src = baselineSrc();
+        const v = src[key] === undefined ? DEFAULTS[key] : src[key];
+        return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
+      };
+      // 一批键里，哪些偏离了当前预设 —— 行内那个小圆点、格子的红点、抬头计数都用它。
+      // 窗口类偏好本来就不进预设（PRESET_SKIP），不参与，免得这几行永远挂着点
+      const changedKeys = keys => (keys || []).filter(key => {
+        if (!key || PRESET_SKIP.indexOf(key) >= 0) return false;
+        if (!(key in DEFAULTS)) return false;
+        return !sameVal(draft[key], baseVal(key));
+      });
       const baselineJson = () => {
-        const src = (() => {
-          const mine = activeCustomPreset();
-          if (mine && mine.data && typeof mine.data === 'object') return mine.data;
-          const builtin = BUILTIN_PRESETS.find(item => item.id === ui.activePresetId);
-          if (builtin && builtin.data) return builtin.data;
-          return DEFAULTS;
-        })();
+        const src = baselineSrc();
         const obj = {};
         Object.keys(DEFAULTS).forEach(key => {
           if (PRESET_SKIP.indexOf(key) >= 0) return;
@@ -1067,6 +1085,13 @@ export function activate(ctx) {
       };
 
       const label = text => h('div', { class: 'ls-t' }, text);
+      // 提示里要显示"预设里原来是几"：布尔写成开关，对象（图层顺序那种）不硬塞文字
+      const showVal = v => {
+        if (typeof v === 'boolean') return v ? '开' : '关';
+        if (v === null || v === undefined || v === '') return '';
+        if (typeof v === 'object') return '';
+        return String(v);
+      };
       // 说明文字压小、压淡、两行截断：有些说明能折到四行（「空档高度」那种），
       // 一行就顶掉两个控件的高度。超出的收进 title，鼠标停上去还能看全
       const sub = text => h('div', {
@@ -1119,6 +1144,8 @@ export function activate(ctx) {
           h('span', { class: 'ls-val' }, fmt(draft[key])),
         ]);
         node.__lsKeys = [key];
+        // 把格式化函数挂上去：行内「预设 62%」要跟当前值同一个单位
+        node.__lsFmt = fmt;
         return node;
       };
 
@@ -1232,9 +1259,38 @@ export function activate(ctx) {
       const field = (text, control, hint) => {
         const keys = (control && control.__lsKeys) || [];
         const block = !!(control && control.__lsBlock);
+        // 这一行偏离了当前预设就在标题前面点一个小圆点，鼠标停上去能看预设里的原值
+        const chg = changedKeys(keys);
+        const fmt = (control && control.__lsFmt) || null;
+        const was = chg
+          .map(key => {
+            const v = baseVal(key);
+            if (fmt) {
+              try { return String(fmt(v)); } catch (error) {}
+            }
+            return showVal(v);
+          })
+          .filter(Boolean)
+          .join(' / ');
         const node = h('div', { class: 'ls-row' + (block ? ' is-block' : '') }, [
           h('div', { class: 'ls-row-txt' }, [
-            h('div', { class: 'ls-tline' }, [label(text), resetDot(keys)]),
+            h('div', { class: 'ls-tline' }, [
+              chg.length
+                ? h('i', {
+                  class: 'ls-chg',
+                  title: was ? '预设里是 ' + was : '这一项和预设不一样',
+                })
+                : null,
+              label(text),
+              // 光有个点还是看不出「原来是多少」，索性把预设里的值直接写出来
+              chg.length && was
+                ? h('span', {
+                  class: 'ls-was',
+                  title: '当前预设里是 ' + was + '，现在改成了别的',
+                }, '预设 ' + was)
+                : null,
+              resetDot(keys),
+            ]),
             hint ? sub(hint) : null,
           ]),
           block ? control : h('div', { class: 'ls-ctl' }, [control]),
@@ -1766,7 +1822,12 @@ export function activate(ctx) {
         }),
       };
 
+      // 「改过没有」有两套口径，别混用：
+      //   · segDirty  —— 跟默认值比，管「重置本组」出不出现（那个按钮推的正是默认值）
+      //   · baseDirty —— 跟当前预设比，管行内小圆点、格子红点、抬头那句「偏离预设 N 项」
+      //     （用户想看的其实是"我这次改了什么"，默认值是另一回事）
       const segDirty = group => group.keys.filter(key => !sameVal(draft[key], DEFAULTS[key]));
+      const baseDirty = group => changedKeys(group.keys);
 
       const searchInput = () =>
         h('input', {
@@ -1782,7 +1843,7 @@ export function activate(ctx) {
       const bentoNode = groups => h('div', { class: 'ls-bento' },
         groups.map(group => {
           const info = TILE_INFO[group.title] ? TILE_INFO[group.title]() : { big: '', sub: '' };
-          const dirty = segDirty(group);
+          const dirty = baseDirty(group);
           const hero = group.title === '预设';
           const open = () => { search.value = ''; view.value = group.title; };
           return h('div', {
@@ -1826,7 +1887,7 @@ export function activate(ctx) {
 
       const homeNode = groups => {
         const q = String(search.value || '').trim().toLowerCase();
-        const changed = groups.reduce((n, group) => n + segDirty(group).length, 0);
+        const changed = groups.reduce((n, group) => n + baseDirty(group).length, 0);
         return h('div', { class: 'ls-home' }, [
           h('div', { class: 'ls-top' }, [
             h('div', { class: 'ls-head-txt' }, [
@@ -1834,7 +1895,7 @@ export function activate(ctx) {
               h('div', { class: 'ls-sub' }, changed
                 // 不写「自动保存」：设置是即时生效的，但那是「存进插件」，
                 // 不等于「存进预设」。这两件事混在一起，用户会以为关掉面板就等于存盘了
-                ? '已改 ' + changed + ' 项 · ' + (isDirty() ? '还没存进预设' : '与预设一致')
+                ? '偏离预设 ' + changed + ' 项 · 还没保存'
                 : groups.length + ' 组 · 点一下进去调'),
             ]),
             h('div', { class: 'ls-spacer' }),
@@ -1863,7 +1924,9 @@ export function activate(ctx) {
 
       const detailNode = groups => {
         const group = groups.find(item => item.title === view.value) || groups[0];
-        const dirty = segDirty(group);
+        // 抬头写「偏离预设」（跟行内小圆点同一口径），按钮管的是"能不能整组推回默认"
+        const dirty = baseDirty(group);
+        const resettable = segDirty(group).length;
         return h('div', { class: 'ls-detail' }, [
           h('div', { class: 'ls-top' }, [
             h('button', {
@@ -1876,7 +1939,7 @@ export function activate(ctx) {
               h('div', { class: 'ls-sub' }, group.title === '预设'
                 ? '内置 ' + BUILTIN_PRESETS.length + ' 套 · 自建 ' + customPresets.length + ' 套'
                 : group.keys.length + ' 项'
-                  + (dirty.length ? ' · 已改 ' + dirty.length + ' 项' : ' · 未改动')),
+                  + (dirty.length ? ' · 偏离预设 ' + dirty.length + ' 项' : ' · 与预设一致')),
             ]),
             h('div', { class: 'ls-spacer' }),
             // 有改动就在这儿落一次：存进当前那套自建预设；内置预设改不了，改存一份新的。
@@ -1894,8 +1957,8 @@ export function activate(ctx) {
                 }, cur ? '保存到当前预设' : '存为新预设');
               })()
               : null,
-            // 本组改过才出现：一键把这组推回默认，不用一项一项点
-            dirty.length
+            // 本组跟默认值不一样才出现：一键把这组推回默认，不用一项一项点
+            resettable
               ? h('button', {
                 type: 'button',
                 class: 'ls-ghost',
