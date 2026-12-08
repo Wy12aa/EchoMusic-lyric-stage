@@ -1880,13 +1880,20 @@ export function activateWindow(ctx) {
       // 逐字时间轴：characters[].startTime / endTime 是毫秒
       // 没有逐字时间轴时，按整句时长把字均分切开，用来支持「逐字模式 = 始终」。
       // Array.from 会按码点切，不会把 emoji / 生僻字拆成两半。
-      const synthChars = cur => {
+      //
+      // 起止**必须**由外面传进来（lineTime / lineEnd），不能拿 line.startTime / endTime 自己减。
+      // 这两种数据形状都在真机上出现过：
+      //   ① 普通 LRC 行只有 time（秒），startTime/endTime 一个都没有 → 相减得 NaN →
+      //      返回 null → 「始终」静默退化成整句裁切，用户看到的就是"始终没有用"；
+      //   ② 有的行 startTime/endTime 是秒、播放头是毫秒 → 相减得 10（毫秒）→
+      //      整句在开局 10ms 内全部点亮，拖尾的 age 变成几十年前，辉光瞬间退成 0。
+      // lineTime() 已经处理过秒/毫秒的判定，lineEnd() 还会在没有 endTime 时
+      // 退到「下一句的开始」，和整句裁切那条路用的是同一个区间 —— 两种模式节奏才一致。
+      const synthChars = (cur, s, e) => {
         const text = String((cur && cur.text) || '');
-        const s = Number(cur && cur.startTime);
-        const e = Number(cur && cur.endTime);
-        if (!(e > s)) return null;
         const chars = Array.from(text);
         if (chars.length < 2) return null;
+        if (!(e > s)) return null;
         const step = (e - s) / chars.length;
         return chars.map((ch, i) => ({
           text: ch,
@@ -3068,7 +3075,9 @@ export function activateWindow(ctx) {
           // （挪到几何之前算：随唱转动要拿"现在唱到哪个字"来反解转角）
           const charMode = String(cfg.value.charMode || 'auto');
           let cs = isCur && charMode !== 'never' ? timedChars(line) : null;
-          if (isCur && !cs && charMode === 'always') cs = synthChars(line);
+          // 「始终」用这一句真正占用的区间（lineTime → lineEnd），而不是行里自带的
+          // startTime/endTime —— 后者要么没有、要么单位不对，见 synthChars 的注释
+          if (isCur && !cs && charMode === 'always') cs = synthChars(line, lineTime(line), lineEnd(i));
           // 扇形旋转支点：居中时就是行盒中心；左对齐时取「文字块自己的中心」
           // （行盒左边 6px 内边距 + 文字半宽）。这样左右对齐转起来看到的是同一种扇形，
           // 而且实际扫动量与 posMap 里按「文字宽/2」算的预留量能对上。
