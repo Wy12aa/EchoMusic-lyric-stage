@@ -618,6 +618,9 @@ const PANEL_CSS = `
 .ls-title{font-size:15px;font-weight:700;letter-spacing:-.01em;white-space:nowrap}
 .ls-sub{font-size:10.5px;color:var(--ls-d);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ls-spacer{flex:1 1 auto}
+/* 详情页右上角的动作按钮收成一组：窄窗下整组掉到第二行（见下面 container 查询），
+   不至于把标题压成 0 宽、把最后一颗挤出面板 */
+.ls-acts{display:flex;align-items:center;gap:6px;margin-left:auto}
 .ls-search{width:148px;height:28px;border-radius:999px;border:1px solid rgba(255,255,255,.14);
   background:rgba(255,255,255,.07);color:var(--ls-t);padding:0 11px;font-size:11.5px;outline:none;
   transition:border-color .18s,box-shadow .18s;margin-left:auto}
@@ -801,6 +804,14 @@ const PANEL_CSS = `
   .ls-tile{padding:7px 9px}
   .ls-card{padding:1px 11px}
   .ls-slider{width:130px}
+}
+@container (max-width:520px){
+  /* 标题 + 返回挤一行，按钮整组掉到第二行右对齐：
+     详情页最多有 4 颗按钮（还原 / 保存 / 另存 / 重置本组），
+     一行塞不下时宁可掉行，也不要把标题压成一条缝、把最后一颗推到面板外 */
+  .ls-detail .ls-top{flex-wrap:wrap;row-gap:7px}
+  .ls-detail .ls-acts{width:100%;order:9;justify-content:flex-end}
+  .ls-detail .ls-top .ls-spacer{display:none}
 }
 `;
 
@@ -2036,6 +2047,58 @@ export function activate(ctx) {
         // 抬头写「偏离预设」（跟行内小圆点同一口径），按钮管的是"能不能整组推回默认"
         const dirty = baseDirty(group);
         const resettable = segDirty(group).length;
+        // 这三种按钮只在"有改动 / 有可重置项"时出现，「预设」页一颗都没有。
+        // 「预设」页不留空容器：窄窗下 .ls-acts 会占满第二行，空着也占一条 7px 的缝
+        const acts = [
+              // 改坏了想退回去：把偏离预设的项一次性还原成预设里的值（不是默认值）
+              group.title !== '预设' && isDirty()
+                ? h('button', {
+                  type: 'button',
+                  class: 'ls-ghost',
+                  title: '把所有改动退回到当前预设里的值',
+                  onClick: () => revertToPreset(),
+                }, '还原')
+                : null,
+              // 有改动就在这儿落一次：存进当前那套自建预设；内置预设改不了，改存一份新的。
+              // 「预设」这一页自己就有「保存」胶囊，不用再叠一个
+              group.title !== '预设' && isDirty()
+                ? (() => {
+                  const cur = activeCustomPreset();
+                  return h('button', {
+                    type: 'button',
+                    class: 'ls-save',
+                    title: cur
+                      ? '把现在的整份外观存进「' + cur.name + '」'
+                      : '当前是内置预设，存一份新的（会先问你名字）',
+                    onClick: saveToActive,
+                  }, cur ? '保存到当前预设' : '存为新预设');
+                })()
+                : null,
+              // 「存为新预设」独立成一颗：以前它和上面那颗共用一个位置 —— 选着自建预设时
+              // 那颗只剩「保存到当前预设」，于是想"以这套为底改一版另存"就得先去「预设」页
+              // 点「+ 新建」。现在两件事各占一颗：实心的是「覆盖当前那套」，
+              // 虚线的是「另存一份，别动当前」。
+              group.title !== '预设' && isDirty() && activeCustomPreset()
+                ? h('button', {
+                  type: 'button',
+                  class: 'ls-ghost',
+                  title: '把现在的整份外观另存为新预设，「' + baseName() + '」保持不变',
+                  onClick: savePreset,
+                }, '存为新预设')
+                : null,
+              // 本组跟默认值不一样才出现：一键把这组推回默认，不用一项一项点
+              resettable
+                ? h('button', {
+                  type: 'button',
+                  class: 'ls-ghost',
+                  title: '把这一组的 ' + group.keys.length + ' 项全部恢复默认',
+                  onClick: () => {
+                    group.keys.forEach(key => { draft[key] = cloneDefault(key); });
+                    queueSave();
+                  },
+                }, '重置本组')
+                : null,
+        ].filter(Boolean);
         return h('div', { class: 'ls-detail' }, [
           h('div', { class: 'ls-top' }, [
             h('button', {
@@ -2051,42 +2114,7 @@ export function activate(ctx) {
                   + (dirty.length ? ' · 偏离「' + baseName() + '」' + dirty.length + ' 项' : ' · 与「' + baseName() + '」一致')),
             ]),
             h('div', { class: 'ls-spacer' }),
-            // 改坏了想退回去：把偏离预设的项一次性还原成预设里的值（不是默认值）
-            group.title !== '预设' && isDirty()
-              ? h('button', {
-                type: 'button',
-                class: 'ls-ghost',
-                title: '把所有改动退回到当前预设里的值',
-                onClick: () => revertToPreset(),
-              }, '还原')
-              : null,
-            // 有改动就在这儿落一次：存进当前那套自建预设；内置预设改不了，改存一份新的。
-            // 「预设」这一页自己就有「保存」胶囊，不用再叠一个
-            group.title !== '预设' && isDirty()
-              ? (() => {
-                const cur = activeCustomPreset();
-                return h('button', {
-                  type: 'button',
-                  class: 'ls-save',
-                  title: cur
-                    ? '把现在的整份外观存进「' + cur.name + '」'
-                    : '当前是内置预设，存一份新的（会先问你名字）',
-                  onClick: saveToActive,
-                }, cur ? '保存到当前预设' : '存为新预设');
-              })()
-              : null,
-            // 本组跟默认值不一样才出现：一键把这组推回默认，不用一项一项点
-            resettable
-              ? h('button', {
-                type: 'button',
-                class: 'ls-ghost',
-                title: '把这一组的 ' + group.keys.length + ' 项全部恢复默认',
-                onClick: () => {
-                  group.keys.forEach(key => { draft[key] = cloneDefault(key); });
-                  queueSave();
-                },
-              }, '重置本组')
-              : null,
+            acts.length ? h('div', { class: 'ls-acts' }, acts) : null,
           ]),
           h('div', { class: 'ls-scroll' }, [h('div', { class: 'ls-card' }, group.items)]),
         ]);
