@@ -1,60 +1,5 @@
 const ACCENT = '#8b7cf6';
 
-// 宿主的全局样式把 input 的 appearance 清掉了，轨道和勾选框都没了。
-// 这里补一套自带样式，作用域限定在 .ls-panel 内。
-const PANEL_CSS = `
-.ls-panel input[type="range"] {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 100% !important;
-  min-width: 120px !important;
-  height: 4px !important;
-  border: none !important;
-  border-radius: 999px !important;
-  background: rgba(140, 140, 160, 0.35) !important;
-  outline: none !important;
-  cursor: pointer !important;
-}
-.ls-panel input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 14px !important;
-  height: 14px !important;
-  border: none !important;
-  border-radius: 50% !important;
-  background: ${ACCENT} !important;
-  box-shadow: 0 0 0 3px rgba(139, 124, 246, 0.18) !important;
-  cursor: pointer !important;
-}
-.ls-panel input[type="checkbox"] {
-  -webkit-appearance: none !important;
-  appearance: none !important;
-  width: 16px !important;
-  height: 16px !important;
-  border-radius: 4px !important;
-  border: 1.5px solid rgba(140, 140, 160, 0.55) !important;
-  background: transparent !important;
-  position: relative !important;
-  cursor: pointer !important;
-  flex: 0 0 auto !important;
-}
-.ls-panel input[type="checkbox"]:checked {
-  background: ${ACCENT} !important;
-  border-color: ${ACCENT} !important;
-}
-.ls-panel input[type="checkbox"]:checked::after {
-  content: '';
-  position: absolute;
-  left: 4.5px;
-  top: 1px;
-  width: 4px;
-  height: 8px;
-  border: solid #fff;
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
-}
-`;
-
 // 内置预设：一套完整的「外观」——排版形态 + 歌词 + 频谱 + 背景光，套用即成型。
 // 窗口类偏好（字号、行距、字体、对齐、控制条位置、穿透）不覆盖，保留用户自己的习惯。
 // 这是四套预设共用的底：各自的差异写在 data 里，没写的就落回这一层。
@@ -573,6 +518,234 @@ const BUILTIN_PRESETS = [
   },
 ];
 
+
+// 设置面板的样式表。
+// 面板渲染在宿主的设置弹窗里（宿主给的是 min(640px, 92vw) 的弹窗，标题栏由宿主画），
+// 所以这里只做「弹窗里面那一块」。样式走独立 <style> 而不是继续全部内联：
+// 胶囊/开关/滑块的 hover、focus、过渡、::-webkit-slider-thumb 这些内联写不了，
+// 硬写也只能每帧重算。颜色一律先取宿主的主题变量（--color-primary 等），
+// 取不到才退回自己的一套暗色 —— 亮色主题下不会变成一块看不清的灰。
+const PANEL_CSS = `
+.ls-panel{--ls-a:var(--color-primary,#f0384a);--ls-t:var(--color-text-main,rgba(255,255,255,.94));
+  --ls-d:var(--color-text-secondary,rgba(255,255,255,.52));--ls-line:rgba(255,255,255,.1);
+  position:relative;display:flex;flex-direction:column;height:clamp(400px,64vh,566px);
+  border-radius:18px;overflow:hidden;background:#141318;color:var(--ls-t);isolation:isolate;
+  box-shadow:0 20px 50px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.1);
+  font-size:13px;line-height:1.4}
+.ls-panel *{box-sizing:border-box}
+.ls-panel button{font:inherit;color:inherit}
+.ls-bg{position:absolute;inset:0;z-index:-1;overflow:hidden;background:#141318}
+.ls-bg-cover{position:absolute;inset:-60px;background-size:cover;background-position:center;
+  filter:blur(46px) saturate(210%) brightness(1.02);transform:scale(1.3);opacity:.58}
+.ls-bg-a,.ls-bg-b{position:absolute;width:440px;height:440px;border-radius:50%;filter:blur(44px);opacity:.55}
+.ls-bg-a{left:-130px;top:-190px;background:radial-gradient(circle,var(--ls-tint,#f0384a),transparent 68%)}
+.ls-bg-b{right:-150px;bottom:-210px;background:radial-gradient(circle,rgba(74,108,240,.8),transparent 68%)}
+.ls-veil{position:absolute;inset:0;background:linear-gradient(140deg,rgba(14,13,18,.42),rgba(9,9,12,.72))}
+
+.ls-home,.ls-detail{position:relative;display:flex;flex-direction:column;height:100%;padding:13px;gap:10px;min-height:0}
+.ls-top{display:flex;align-items:center;gap:8px;flex:0 0 auto;min-height:28px}
+.ls-head-txt{display:flex;flex-direction:column;gap:1px;min-width:0}
+.ls-title{font-size:15px;font-weight:700;letter-spacing:-.01em;white-space:nowrap}
+.ls-sub{font-size:10.5px;color:var(--ls-d);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ls-spacer{flex:1 1 auto}
+.ls-search{width:148px;height:28px;border-radius:999px;border:1px solid rgba(255,255,255,.14);
+  background:rgba(255,255,255,.07);color:var(--ls-t);padding:0 11px;font-size:11.5px;outline:none;
+  transition:border-color .18s,box-shadow .18s;margin-left:auto}
+.ls-search::placeholder{color:rgba(255,255,255,.34)}
+.ls-search:focus{border-color:var(--ls-a);box-shadow:0 0 0 3px color-mix(in srgb,var(--ls-a) 22%,transparent)}
+.ls-back,.ls-ghost{border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);
+  border-radius:999px;height:26px;padding:0 11px;font-size:11.5px;cursor:pointer;
+  transition:background .16s,border-color .16s;white-space:nowrap}
+.ls-back:hover,.ls-ghost:hover{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.24)}
+.ls-badge{font-size:10.5px;padding:2px 8px;border-radius:999px;white-space:nowrap;
+  background:color-mix(in srgb,var(--ls-a) 22%,transparent);color:var(--ls-a)}
+
+.ls-bento{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  grid-auto-rows:minmax(0,1fr);gap:7px}
+.ls-tile{border-radius:13px;padding:9px 10px;border:1px solid rgba(255,255,255,.1);
+  background:rgba(255,255,255,.055);-webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%);display:flex;flex-direction:column;gap:1px;
+  cursor:pointer;text-align:left;position:relative;overflow:hidden;min-width:0;
+  transition:background .16s,transform .16s,border-color .16s}
+.ls-tile:hover{background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.2);transform:translateY(-1px)}
+.ls-tile:focus-visible{outline:2px solid var(--ls-a);outline-offset:1px}
+.ls-tile-h{display:flex;align-items:center;gap:5px;font-size:10.5px;font-weight:600;
+  color:rgba(255,255,255,.55);letter-spacing:.02em;white-space:nowrap;overflow:hidden}
+.ls-tile-h svg{width:12px;height:12px;flex:0 0 auto;opacity:.9}
+.ls-tile-big{font-size:16px;font-weight:700;letter-spacing:-.02em;line-height:1.15;margin-top:auto;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ls-tile-sm{font-size:10px;color:rgba(255,255,255,.42);line-height:1.3;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.ls-tile-dot{position:absolute;top:8px;right:8px;width:5px;height:5px;border-radius:50%;
+  background:var(--ls-a);box-shadow:0 0 7px var(--ls-a)}
+.ls-tile.is-hero{grid-column:span 2;grid-row:span 2;
+  background:linear-gradient(155deg,color-mix(in srgb,var(--ls-a) 26%,transparent),rgba(255,255,255,.04) 62%);
+  border-color:color-mix(in srgb,var(--ls-a) 34%,transparent)}
+.ls-tile.is-hero .ls-tile-big{font-size:20px}
+.ls-dots{display:flex;gap:4px;margin-top:6px}
+.ls-dots i{width:9px;height:9px;border-radius:50%;box-shadow:0 0 0 1px rgba(255,255,255,.28)}
+.ls-dots i.on{box-shadow:0 0 0 2px rgba(255,255,255,.85)}
+
+.ls-scroll{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:9px;overflow-y:auto;
+  padding-right:2px;scrollbar-width:thin}
+.ls-scroll::-webkit-scrollbar{width:6px}
+.ls-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,.16);border-radius:3px}
+.ls-card{border-radius:14px;border:1px solid rgba(255,255,255,.11);background:rgba(22,21,27,.42);
+  -webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+  padding:1px 14px;flex:0 0 auto}
+.ls-group-label{font-size:10.5px;font-weight:600;letter-spacing:.06em;color:rgba(255,255,255,.4);
+  padding:9px 0 1px}
+
+.ls-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;
+  padding:10px 0;min-width:0}
+.ls-card>*+*{border-top:1px solid var(--ls-line)}
+.ls-card>*:last-child{padding-bottom:9px}
+.ls-indent>*+*{border-top:0}
+.ls-row.is-block{grid-template-columns:minmax(0,1fr);row-gap:7px}
+.ls-row-txt{min-width:0}
+.ls-tline{display:flex;align-items:center;gap:6px;min-width:0}
+.ls-t{font-size:12.5px;font-weight:600;line-height:1.35;min-width:0}
+.ls-d{font-size:11px;color:var(--ls-d);line-height:1.45;margin-top:2px;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.ls-indent{padding-left:11px;border-left:2px solid rgba(255,255,255,.13);margin:1px 0}
+.ls-indent .ls-row+.ls-row{border-top-color:rgba(255,255,255,.07)}
+.ls-subtitle{font-size:11px;font-weight:600;color:rgba(255,255,255,.55);padding:8px 0 2px;
+  letter-spacing:.02em}
+
+.ls-reset-dot{width:17px;height:17px;border-radius:50%;border:1px solid rgba(255,255,255,.2);
+  background:transparent;display:flex;align-items:center;justify-content:center;font-size:10px;
+  line-height:1;cursor:pointer;opacity:.55;flex:0 0 auto;transition:opacity .16s,border-color .16s}
+.ls-reset-dot:hover{opacity:1;border-color:var(--ls-a);color:var(--ls-a)}
+
+.ls-sw{position:relative;width:38px;height:22px;flex:0 0 auto;display:block;cursor:pointer}
+.ls-sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.ls-sw i{position:absolute;inset:0;border-radius:999px;background:rgba(255,255,255,.16);
+  transition:background .18s,box-shadow .18s;pointer-events:none}
+.ls-sw i::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.45);transition:transform .18s}
+.ls-sw input:checked+i{background:var(--ls-a);box-shadow:0 0 14px color-mix(in srgb,var(--ls-a) 45%,transparent)}
+.ls-sw input:checked+i::after{transform:translateX(16px)}
+.ls-sw input:focus-visible+i{outline:2px solid var(--ls-a);outline-offset:2px}
+
+.ls-slider{display:flex;align-items:center;gap:9px;width:170px;min-width:0;flex:0 0 auto}
+.ls-range{-webkit-appearance:none;appearance:none;flex:1 1 auto;min-width:0;height:18px;background:transparent;margin:0}
+.ls-range::-webkit-slider-runnable-track{height:4px;border-radius:999px;
+  background:linear-gradient(90deg,var(--ls-a) 0 var(--ls-p,50%),rgba(255,255,255,.18) var(--ls-p,50%) 100%)}
+.ls-range::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;margin-top:-4px;
+  border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);cursor:pointer}
+.ls-range:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 4px color-mix(in srgb,var(--ls-a) 30%,transparent)}
+.ls-val{flex:0 0 auto;min-width:40px;text-align:right;font-size:11.5px;color:var(--ls-d);
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+
+.ls-seg{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.ls-seg-b{border-radius:999px;padding:4px 10px;font-size:11.5px;cursor:pointer;white-space:nowrap;
+  border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:rgba(255,255,255,.66);
+  transition:background .14s,color .14s,border-color .14s}
+.ls-seg-b:hover{background:rgba(255,255,255,.11);color:var(--ls-t)}
+.ls-seg-b.on{background:rgba(255,255,255,.92);border-color:transparent;color:#16161a;font-weight:600}
+
+.ls-color{width:44px;height:26px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:8px;
+  background:transparent;cursor:pointer}
+.ls-note{font-size:10.5px;color:rgba(255,255,255,.35);line-height:1.5;padding:2px 0 8px}
+.ls-input{height:28px;border-radius:8px;border:1px solid rgba(255,255,255,.26);
+  background:rgba(0,0,0,.42);color:var(--ls-t);padding:0 9px;font-size:12px;outline:none;min-width:0}
+.ls-input::placeholder{color:rgba(255,255,255,.34)}
+.ls-input:focus{border-color:var(--ls-a);box-shadow:0 0 0 3px color-mix(in srgb,var(--ls-a) 20%,transparent)}
+.ls-preset-head{display:flex;align-items:baseline;gap:5px;font-size:11px;
+  color:rgba(255,255,255,.42);padding:9px 0 0}
+.ls-preset-head b{font-size:13px;font-weight:600;color:var(--ls-t)}
+.ls-pill{border-radius:999px;padding:4px 11px;font-size:11.5px;cursor:pointer;border:1px solid rgba(255,255,255,.16);
+  background:rgba(255,255,255,.05);color:rgba(255,255,255,.72);white-space:nowrap;transition:background .14s,color .14s}
+.ls-pill:hover{background:rgba(255,255,255,.11)}
+.ls-pill.on{background:var(--ls-a);border-color:transparent;color:#fff;font-weight:600}
+.ls-pill.primary{background:var(--ls-a);border-color:transparent;color:#fff;font-weight:600}
+.ls-pill.dash{border-style:dashed}
+.ls-pill-x{border-radius:0 999px 999px 0;border-left:none;padding:4px 8px}
+.ls-pill-l{border-radius:999px 0 0 999px}
+.ls-mini{width:24px;height:24px;border-radius:50%;border:1px solid rgba(255,255,255,.16);
+  background:transparent;cursor:pointer;display:flex;align-items:center;justify-content:center;
+  font-size:10px;opacity:.6;transition:opacity .14s,border-color .14s,color .14s}
+.ls-mini:hover{opacity:1;border-color:var(--ls-a);color:var(--ls-a)}
+.ls-preset-line{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:9px 0 10px}
+.ls-health{display:grid;gap:5px;font-size:11px;padding:2px 0 10px;line-height:1.5}
+.ls-ctl{display:flex;align-items:center;justify-content:flex-end;min-width:0}
+.ls-area{width:100%;resize:vertical;padding:8px 10px;border-radius:10px;
+  border:1px solid rgba(255,255,255,.18);background:rgba(0,0,0,.28);color:var(--ls-t);
+  font:11px/1.5 ui-monospace,Consolas,monospace;outline:none}
+.ls-area:focus{border-color:var(--ls-a)}
+.ls-pill-group{display:flex;align-items:center}
+.ls-naming{display:flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0}
+.ls-naming .ls-input{flex:1 1 auto;min-width:60px;height:26px}
+.ls-empty{font-size:11.5px;color:rgba(255,255,255,.4);padding:10px 2px}
+.ls-preset-mini{display:flex;flex-direction:column;gap:3px;margin:7px 0 2px;min-width:0}
+.ls-mini-row{display:flex;align-items:center;gap:6px;width:100%;border:0;border-radius:8px;
+  background:rgba(255,255,255,.06);padding:4px 7px;font-size:11px;cursor:pointer;text-align:left;
+  transition:background .14s;min-width:0}
+.ls-mini-row:hover{background:rgba(255,255,255,.14)}
+.ls-mini-row i{width:8px;height:8px;border-radius:50%;flex:0 0 auto;
+  box-shadow:0 0 0 1px rgba(255,255,255,.3)}
+.ls-mini-row span{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ls-mini-row em{flex:0 0 auto;font-style:normal;font-size:9.5px;opacity:.75}
+.ls-mini-row.on{background:rgba(255,255,255,.16)}
+.ls-mini-row.on em{opacity:1}
+.ls-layers{display:flex;flex-direction:column;gap:8px;padding:2px 0 4px}
+.ls-layer{display:flex;flex-direction:column;gap:4px}
+.ls-layer-h{display:flex;align-items:center;gap:7px}
+.ls-layer-no{width:14px;font-size:10.5px;color:rgba(255,255,255,.35);font-variant-numeric:tabular-nums}
+.ls-layer-nm{flex:1 1 auto;font-size:12px}
+.ls-layer-op{display:flex;align-items:center;gap:8px;padding-left:21px;max-width:250px}
+.ls-layer-op .ls-range{flex:0 0 118px;width:118px}
+.ls-preset-block{display:flex;flex-direction:column;gap:6px;padding:2px 0 6px}
+.ls-preset-block .ls-preset-line{padding-bottom:0}
+.ls-io{display:flex;flex-direction:column;gap:7px;padding:2px 0 10px}
+.ls-io-bar{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+/* 宿主给的是 min(640px,92vw)：窗口一窄（<560）四列格里就只剩 90px，
+   「固定行槽 · 居中」这种主值会被截成「固定行…」。窄的时候换三列、字号收一档。
+   放最末是必须的 —— @container 不加权重，基础规则在后面就会把它盖掉 */
+.ls-panel{container-type:inline-size}
+@container (max-width:560px){
+  .ls-bento{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ls-tile.is-hero{grid-column:span 3;grid-row:span 1}
+  .ls-preset-mini{display:none}
+  .ls-tile-big{font-size:13px}
+  .ls-tile.is-hero .ls-tile-big{font-size:17px}
+  .ls-tile{padding:7px 9px}
+  .ls-card{padding:1px 11px}
+  .ls-slider{width:130px}
+}
+`;
+
+// 分组图标：和宿主一样是 1.7px 线宽的单色 path，颜色跟 currentColor
+const GROUP_ICONS = {
+  star: 'M12 3l2.2 5.4 5.8.5-4.4 3.8 1.3 5.7L12 15.9 7.1 18.4l1.3-5.7L4 8.9l5.8-.5z',
+  window: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 9h16',
+  disc: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 13.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z',
+  align: 'M4 6h16M4 12h10M4 18h13',
+  type: 'M5 5h14M9 5v14M15 9h4M17 9v10',
+  zap: 'M13 3L5 14h6l-1 7 8-11h-6z',
+  cube: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 3v18M4 7.5l8 4.5 8-4.5',
+  wave: 'M3 12h2l2-5 3 10 3-13 3 16 2-8h3',
+  panel: 'M4 5h16v14H4zM9 5v14',
+  layers: 'M12 4l8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4',
+  play: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM10 9l5 3-5 3z',
+  sliders: 'M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M8 15v4',
+  info: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11.2v5.4M12 7.7v.1',
+  pen: 'M4 20h4L19 9l-4-4L4 16zM14.5 5.5l4 4',
+};
+
+const PANEL_STYLE_ID = 'ls-panel-style';
+// 样式只注入一次：设置弹窗会被反复开关，每次都塞一个 <style> 会越积越多
+const ensurePanelStyle = () => {
+  try {
+    if (typeof document === 'undefined') return;
+    if (document.getElementById(PANEL_STYLE_ID)) return;
+    const el = document.createElement('style');
+    el.id = PANEL_STYLE_ID;
+    el.textContent = PANEL_CSS;
+    document.head.appendChild(el);
+  } catch (error) {}
+};
+
 let playerTimer = 0;
 
 export function activate(ctx) {
@@ -586,13 +759,57 @@ export function activate(ctx) {
       const ui = reactive({ activePresetId: null, savedJson: '' });
       const io = reactive({ mode: '', text: '', msg: '' });
       const search = ref('');
-      const collapsed = reactive({});
-      // 首次打开只留「预设」展开：十几组全摊开是一屏望不到底的长条，
-      // 这才是"乱"的另一半来源（前一半是控件列对不齐）。后面再点开就按用户手动状态走
-      let collapsedInit = false;
+      // 当前看的是哪一块：'home' 是便当总览，其余是分组名。
+      // 早先是"13 组全摊开 + 折叠"，十几组叠在一起就是一条望不到底的长条；
+      // 现在一次只显示一组，其余靠总览那一屏去点
+      const view = ref('home');
+      // 新建 / 重命名预设时的内联输入框（宿主的 Electron 渲染进程里 window.prompt 是禁用的，
+      // 弹不出系统输入框，所以只能自己在面板里给一个）。
+      // mode: 'new' 新建一个 / 'rename' 改现有那个的名字
+      const naming = reactive({ open: false, mode: 'new', id: '', name: '' });
+      const cover = reactive({ url: '', tint: '' });
       // 浮窗把运行异常/逐字检测结果写进 storage，设置面板这边轮询读
       const health = reactive({ tick: null, chars: null, inter: null, frame: null });
       let healthTimer = 0;
+      // 面板的底色跟着正在放的那张封面走（虚化 + 取平均色做光晕）。
+      // 取色失败（跨域封面、canvas 被污染）就退回主题色 —— 面板不能因为拿不到封面就变灰
+      const readCover = () => {
+        try {
+          const np = ctx.nowPlaying;
+          if (!np || typeof np.getSnapshot !== 'function') return;
+          Promise.resolve(np.getSnapshot()).then(snap => {
+            const pb = (snap && snap.playback) || null;
+            const url = (pb && pb.coverUrl) || '';
+            if (!url || url === cover.url) return;
+            cover.url = url;
+            const img = new Image();
+            img.onload = () => {
+              try {
+                const c = document.createElement('canvas');
+                c.width = 8;
+                c.height = 8;
+                const g2 = c.getContext('2d');
+                g2.drawImage(img, 0, 0, 8, 8);
+                const d = g2.getImageData(0, 0, 8, 8).data;
+                let r = 0;
+                let gg = 0;
+                let b = 0;
+                const n = d.length / 4;
+                for (let i = 0; i < d.length; i += 4) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; }
+                r = r / n; gg = gg / n; b = b / n;
+                // 很暗的封面直接把亮度抬上来，否则光晕等于没画
+                const max = Math.max(r, gg, b) || 1;
+                const k = max < 96 ? 96 / max : 1;
+                const cl = v => Math.max(0, Math.min(255, Math.round(v * k)));
+                cover.tint = 'rgba(' + cl(r) + ',' + cl(gg) + ',' + cl(b) + ',.9)';
+              } catch (error) {}
+            };
+            img.src = url;
+          }).catch(() => {});
+        } catch (error) {}
+      };
+      readCover();
+
       const readHealth = () => {
         try {
           Promise.resolve(ctx.storage.get('tickError'))
@@ -618,20 +835,11 @@ export function activate(ctx) {
       readHealth();
       if (typeof setInterval === 'function') healthTimer = setInterval(readHealth, 2500);
       let timer = 0;
-      let styleEl = null;
-
-      if (typeof document !== 'undefined' && !document.querySelector('style[data-lyric-stage]')) {
-        styleEl = document.createElement('style');
-        styleEl.setAttribute('data-lyric-stage', '');
-        styleEl.textContent = PANEL_CSS;
-        document.head.appendChild(styleEl);
-      }
+      ensurePanelStyle();
 
       onBeforeUnmount(() => {
         clearTimeout(timer);
         if (healthTimer) clearInterval(healthTimer);
-        if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
-        styleEl = null;
       });
 
       try {
@@ -707,62 +915,68 @@ export function activate(ctx) {
       };
       const isDirty = () => draftJson() !== ui.savedJson;
 
-      // 保存到当前选中的预设；内置预设或未选中时另存为新预设
-      const saveToActive = () => {
-        const data = JSON.parse(draftJson());
-        const existing = customPresets.find(item => item.id === ui.activePresetId);
-        if (existing) {
-          existing.data = data;
-          persistPresets();
-        } else {
-          const preset = {
-            id: 'p' + Date.now(),
-            name: '预设 ' + (customPresets.length + 1),
-            data,
-          };
-          customPresets.push(preset);
-          ui.activePresetId = preset.id;
-          persistPresets();
-        }
-        ui.savedJson = draftJson();
-      };
-
-      const applyPreset = preset => {
-        if (!preset) return;
-        if (preset.data) {
-          // 自定义预设：全量套用
-          Object.keys(DEFAULTS).forEach(key => {
-            if (PRESET_SKIP.indexOf(key) >= 0) return;
-            if (preset.data[key] !== undefined) draft[key] = cloneVal(preset.data[key]);
-          });
-        } else if (preset.colors) {
-          // 内置预设：只换配色
-          PRESET_KEYS.forEach(key => {
-            if (preset.colors[key] !== undefined) draft[key] = preset.colors[key];
-          });
-        }
-        ui.activePresetId = preset.id;
-        try { ctx.storage.set('activePreset', preset.id).catch(() => {}); } catch (error) {}
-        queueSave();
-        ui.savedJson = draftJson();
-      };
-
-      const savePreset = () => {
+      const draftData = () => {
         const data = {};
         Object.keys(DEFAULTS).forEach(key => {
           if (PRESET_SKIP.indexOf(key) >= 0) return;
-          data[key] = draft[key];
+          const v = draft[key] === undefined ? DEFAULTS[key] : draft[key];
+          data[key] = v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
         });
-        const preset = {
-          id: 'p' + Date.now(),
-          name: '预设 ' + (customPresets.length + 1),
-          data,
-        };
-        customPresets.push(preset);
-        ui.activePresetId = preset.id;
-        persistPresets();
-        ui.savedJson = draftJson();
+        return data;
       };
+
+      // —— 预设改名 ——
+      // 名字要能自己起：以前固定叫「预设 N」，攒到五六个之后完全分不出谁是谁。
+      // 宿主是 Electron 渲染进程，window.prompt 被禁用了，所以输入框只能开在面板里
+      const beginNew = () => {
+        naming.open = true;
+        naming.mode = 'new';
+        naming.id = '';
+        naming.name = '预设 ' + (customPresets.length + 1);
+      };
+      const beginRename = preset => {
+        if (!preset) return;
+        naming.open = true;
+        naming.mode = 'rename';
+        naming.id = preset.id;
+        naming.name = preset.name;
+      };
+      const cancelNaming = () => {
+        naming.open = false;
+        naming.mode = 'new';
+        naming.id = '';
+        naming.name = '';
+      };
+      const commitNaming = () => {
+        const name = String(naming.name || '').trim().slice(0, 24)
+          || '预设 ' + (customPresets.length + 1);
+        if (naming.mode === 'rename') {
+          const hit = customPresets.find(item => item.id === naming.id);
+          if (hit) hit.name = name;
+          persistPresets();
+        } else {
+          const preset = { id: 'p' + Date.now(), name, data: draftData() };
+          customPresets.push(preset);
+          ui.activePresetId = preset.id;
+          persistPresets();
+          ui.savedJson = draftJson();
+        }
+        cancelNaming();
+      };
+
+      // 保存到当前选中的预设；内置预设或未选中时另存为新预设（这时才问名字）
+      const saveToActive = () => {
+        const existing = customPresets.find(item => item.id === ui.activePresetId);
+        if (existing) {
+          existing.data = draftData();
+          persistPresets();
+          ui.savedJson = draftJson();
+          return;
+        }
+        beginNew();
+      };
+
+      const savePreset = () => beginNew();
 
       const removePreset = id => {
         const i = customPresets.findIndex(item => item.id === id);
@@ -786,24 +1000,25 @@ export function activate(ctx) {
         }, 300);
       };
 
-      const label = text => h('div', { style: { fontSize: '13px', lineHeight: '1.35' } }, text);
-      // 说明文字压小、压淡、行高收紧：之前每条 11px/1.5 的说明连成一片，
-      // 十几行小字在 420px 的弹窗里像一整块灰雾，把真正的控件淹掉了。
-      // 再给一个两行上限：有些说明能折到四行（「空档高度」那种），
+      // 值和默认值比：对象/数组（图层顺序、每层不透明度）不能只比引用
+      const sameVal = (a, b) => {
+        if (a === b) return true;
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+        try { return JSON.stringify(a) === JSON.stringify(b); } catch (error) { return false; }
+      };
+      // 恢复默认时要给一份拷贝：bgOrder / layerOpacity 是对象，直接指回 DEFAULTS
+      // 之后用户一动就把默认值本身改掉了
+      const cloneDefault = key => {
+        const v = DEFAULTS[key];
+        return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
+      };
+
+      const label = text => h('div', { class: 'ls-t' }, text);
+      // 说明文字压小、压淡、两行截断：有些说明能折到四行（「空档高度」那种），
       // 一行就顶掉两个控件的高度。超出的收进 title，鼠标停上去还能看全
       const sub = text => h('div', {
+        class: 'ls-d',
         title: typeof text === 'string' ? text : '',
-        style: {
-          fontSize: '11px',
-          lineHeight: '1.45',
-          opacity: '.42',
-          marginTop: '2px',
-          display: '-webkit-box',
-          WebkitLineClamp: '2',
-          WebkitBoxOrient: 'vertical',
-          overflow: 'hidden',
-          overflowWrap: 'anywhere',
-        },
       }, text);
 
       // 单项恢复默认：只有当前值和 DEFAULTS 不一样时才出现，免得每行都挂个按钮。
@@ -811,66 +1026,44 @@ export function activate(ctx) {
       const resetDot = keys => {
         const list = (keys || []).filter(Boolean);
         if (!list.length) return null;
-        const dirty = list.some(key => draft[key] !== DEFAULTS[key]);
-        if (!dirty) return null;
+        if (!list.some(key => !sameVal(draft[key], DEFAULTS[key]))) return null;
         return h('button', {
           type: 'button',
+          class: 'ls-reset-dot',
           title: '恢复默认',
           onClick: () => {
-            list.forEach(key => { draft[key] = DEFAULTS[key]; });
+            list.forEach(key => { draft[key] = cloneDefault(key); });
             queueSave();
-          },
-          style: {
-            flex: '0 0 auto',
-            width: '18px',
-            height: '18px',
-            padding: '0',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: '50%',
-            border: '1px solid rgba(128,128,128,.32)',
-            background: 'transparent',
-            color: 'inherit',
-            font: 'inherit',
-            fontSize: '11px',
-            lineHeight: '1',
-            opacity: '.55',
-            cursor: 'pointer',
           },
         }, '↺');
       };
 
+      // 已过段的百分比：轨道用一根 linear-gradient 画（见 .ls-range 的 --ls-p），
+      // 不能用 accent-color —— 那个颜色跟不了宿主的主题色
+      const pctOf = (key, min, max) => {
+        const lo = Number(min);
+        const hi = Number(max);
+        const span = hi - lo || 1;
+        const cur = Math.max(lo, Math.min(hi, Number(draft[key])));
+        return Math.round(((cur - lo) / span) * 100) + '%';
+      };
+
       const slider = (key, min, max, step, fmt) => {
-        const node = h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', width: '100%', minWidth: '0' } }, [
+        const node = h('div', { class: 'ls-slider' }, [
           h('input', {
             type: 'range',
             min,
             max,
             step,
             value: draft[key],
-            style: { flex: '1 1 auto', accentColor: ACCENT },
+            class: 'ls-range',
+            style: { '--ls-p': pctOf(key, min, max) },
             onInput: event => {
               draft[key] = Number(event.target.value);
               queueSave();
             },
           }),
-          h(
-            'span',
-            {
-              style: {
-                flex: '0 0 auto',
-                minWidth: '52px',
-                textAlign: 'right',
-                fontSize: '12px',
-                opacity: '.65',
-                fontVariantNumeric: 'tabular-nums',
-                // 「50% 行高」这种带单位的数值以前会折成两行，把行高撑歪
-                whiteSpace: 'nowrap',
-              },
-            },
-            fmt(draft[key]),
-          ),
+          h('span', { class: 'ls-val' }, fmt(draft[key])),
         ]);
         node.__lsKeys = [key];
         return node;
@@ -881,69 +1074,37 @@ export function activate(ctx) {
         return node;
       };
 
+      // 开关本身只有那颗胶囊（38×22，见 .ls-sw），文字交给 field 去排 ——
+      // 这样「标签在左、控件在右」这条对齐规则对开关和滑块是同一套
       const toggle = (key, text, hint) => {
-        const node = h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', cursor: 'pointer' } }, [
+        const box = h('label', { class: 'ls-sw' }, [
           h('input', {
             type: 'checkbox',
             checked: draft[key],
-            style: { marginTop: '3px', accentColor: ACCENT, flex: '0 0 auto' },
             onChange: event => {
               draft[key] = event.target.checked;
               queueSave();
             },
           }),
-          h('div', { style: { minWidth: '0' } }, [label(text), hint ? sub(hint) : null]),
+          h('i'),
         ]);
-        // 键要挂在节点上：分组标题的「本组恢复默认」靠它汇总本组有哪些键
-        node.__lsText = (text + ' ' + (hint || '')).toLowerCase();
-        node.__lsKeys = [key];
-        return node;
+        box.__lsKeys = [key];
+        return field(text, box, hint);
       };
 
+      // 选项一律占满整行、做成胶囊：8 个选项的「滚动缓动」挤在 208px 的控件列里
+      // 会折成三行、每行长度都不一样，看着像撒了一地
       const segment = (key, options) => {
-        const node = h(
-          'div',
-          {
-            // 选项排成等宽网格而不是自由换行：8 个选项的「滚动缓动」以前会挤成
-            // 3 行、每行长度都不一样，看着像撒了一地。
-            // 用 auto-fill 而不是 auto-fit：auto-fit 会把空轨道折掉，
-            // 末行只有 3 个时它们会被拉到整宽 —— 5 个一行、3 个一行，两行宽度还是不一样
-            style: {
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(72px, 1fr))',
-              gap: '6px',
-              width: '100%',
+        const node = h('div', { class: 'ls-seg' }, options.map(option =>
+          h('button', {
+            type: 'button',
+            class: 'ls-seg-b' + (draft[key] === option.value ? ' on' : ''),
+            onClick: () => {
+              draft[key] = option.value;
+              queueSave();
             },
-          },
-          options.map(option =>
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  draft[key] = option.value;
-                  queueSave();
-                },
-                style: {
-                  padding: '4px 8px',
-                  borderRadius: '8px',
-                  cursor: 'pointer',
-                  font: 'inherit',
-                  fontSize: '12px',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  border: '1px solid ' + (draft[key] === option.value ? ACCENT : 'rgba(128,128,128,.35)'),
-                  background: draft[key] === option.value ? ACCENT : 'transparent',
-                  color: draft[key] === option.value ? '#fff' : 'inherit',
-                },
-              },
-              option.label,
-            ),
-          ),
-        );
+          }, option.label)));
         node.__lsKeys = [key];
-        // 选项组要占满一行：和滑块挤在同一列 216px 里会被压成两三行
         node.__lsBlock = true;
         return node;
       };
@@ -1013,37 +1174,18 @@ export function activate(ctx) {
         };
       })();
 
-      // 一行两项：标签在左、控件在右，**控件列的宽度固定**。
-      // 以前控件是紧跟在标签后面的，标签长短不同 → 每个滑块的起点都在跳，
-      // 十几行下来右边那条滑块列像锯齿，这是"看着乱"最主要的一条。
-      // 选项组（segment）这类宽控件改成上下两行、占满整宽。
-      const CONTROL_COL = '208px';
+      // 一行两项：标签在左、控件在右。控件列是 auto 宽（滑块自己定 170px、
+      // 开关 38px），所以右边那条边永远齐着卡片内边距，不会像以前那样跟着标签长短跳
       const field = (text, control, hint) => {
         const keys = (control && control.__lsKeys) || [];
         const block = !!(control && control.__lsBlock);
-        const labelRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '0' } }, [
-          label(text),
-          resetDot(keys),
-        ]);
-        // 说明压在整行下面，而不是挤在标签那一列里：
-        // 标签列只有 160px 宽（控件列固定 208px），一句「唱到下一句、整排往上走的时间」
-        // 就会在末尾掉出一个「间」字。整行宽有 370px，同样一句只占一行，也不会再断字
-        const node = block
-          ? h('div', { style: { display: 'grid', rowGap: '6px' } }, [
-            h('div', { style: { minWidth: '0' } }, [labelRow, hint ? sub(hint) : null]),
-            control,
-          ])
-          : h('div', { style: { display: 'grid', rowGap: '2px' } }, [
-            h('div', {
-              style: {
-                display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1fr) ' + CONTROL_COL,
-                alignItems: 'center',
-                columnGap: '12px',
-              },
-            }, [labelRow, control]),
+        const node = h('div', { class: 'ls-row' + (block ? ' is-block' : '') }, [
+          h('div', { class: 'ls-row-txt' }, [
+            h('div', { class: 'ls-tline' }, [label(text), resetDot(keys)]),
             hint ? sub(hint) : null,
-          ]);
+          ]),
+          block ? control : h('div', { class: 'ls-ctl' }, [control]),
+        ]);
         node.__lsText = (text + ' ' + (hint || '')).toLowerCase();
         node.__lsKeys = keys;
         return node;
@@ -1052,34 +1194,17 @@ export function activate(ctx) {
       // 从属项：左侧一条细线 + 缩进，让人一眼看出它属于上面那个开关
       const indent = node => {
         if (!node) return node;
-        const wrap = h('div', {
-          style: {
-            paddingLeft: '14px',
-            marginLeft: '2px',
-            borderLeft: '2px solid rgba(128,128,128,.22)',
-          },
-        }, [node]);
+        const wrap = h('div', { class: 'ls-indent' }, [node]);
         if (node.__lsText) wrap.__lsText = node.__lsText;
         if (node.__lsKeys) wrap.__lsKeys = node.__lsKeys;
         return wrap;
       };
       const subField = (text, control, hint) => indent(field(text, control, hint));
 
-      // 组内小标题：和 groupTitle 不是一回事 —— groupTitle 会开一个**新的折叠分组**
-      // （自带右上角三角、和「窗口」「歌词」平级），组内想再分一小段只能用这个。
-      // 缩进 + 左侧细线和 subField 对齐，看起来才属于上面的开关。
+      // 组内小标题：和 view 里的分组不是一回事 —— 分组是总览里的一格，
+      // 这里只是把一组里的控件再分一小段（3D 那组按 X/Y/Z 轴分）
       const subTitle = text => {
-        const node = h('div', {
-          style: {
-            paddingLeft: '14px',
-            marginLeft: '2px',
-            borderLeft: '2px solid rgba(128,128,128,.22)',
-            fontSize: '12px',
-            fontWeight: '600',
-            opacity: '.75',
-            letterSpacing: '.02em',
-          },
-        }, text);
+        const node = h('div', { class: 'ls-subtitle' }, text);
         node.__lsText = String(text).toLowerCase();
         return node;
       };
@@ -1130,150 +1255,132 @@ export function activate(ctx) {
       const orderBlock = () => {
         const list = visibleOrder();
         if (!list.length) {
-          return tag(h('div', { style: { fontSize: '11px', opacity: '.5' } },
-            '（上面几个开关都关着，没有可排序的图层）'), '图层顺序 空');
+          return tag(h('div', { class: 'ls-empty' }, '（上面几个开关都关着，没有可排序的图层）'), '图层顺序 空');
         }
         const arrow = (glyph, disabled, onClick) =>
           h('button', {
             type: 'button',
+            class: 'ls-mini',
             disabled,
             onClick,
-            style: {
-              width: '26px',
-              height: '22px',
-              borderRadius: '6px',
-              cursor: disabled ? 'default' : 'pointer',
-              font: 'inherit',
-              fontSize: '11px',
-              lineHeight: '1',
-              border: '1px solid ' + (disabled ? 'rgba(128,128,128,.18)' : 'rgba(128,128,128,.4)'),
-              background: 'transparent',
-              color: disabled ? 'rgba(128,128,128,.35)' : 'inherit',
-            },
+            style: { opacity: disabled ? '.22' : '', cursor: disabled ? 'default' : 'pointer' },
           }, glyph);
-        return tag(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
+        const node = tag(h('div', { class: 'ls-layers' },
           list.map((key, i) =>
-            h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: '5px' } }, [
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
-                h('span', {
-                  style: { width: '16px', fontSize: '11px', opacity: '.4', fontVariantNumeric: 'tabular-nums' },
-                }, String(i + 1)),
-                h('span', { style: { flex: '1 1 auto', fontSize: '12.5px' } }, BG_LABELS[key] || key),
+            h('div', { key, class: 'ls-layer' }, [
+              h('div', { class: 'ls-layer-h' }, [
+                h('span', { class: 'ls-layer-no' }, String(i + 1)),
+                h('span', { class: 'ls-layer-nm' }, BG_LABELS[key] || key),
                 arrow('↑', i === 0, () => moveLayer(key, -1)),
                 arrow('↓', i === list.length - 1, () => moveLayer(key, 1)),
               ]),
               // 每层自己的不透明度：封面是实图，压在光晕上面就只能靠这个透出来
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingLeft: '24px' } }, [
+              h('div', { class: 'ls-layer-op' }, [
                 h('input', {
                   type: 'range',
                   min: 0,
                   max: 100,
                   step: 5,
                   value: opOf(key),
-                  style: { width: '112px', accentColor: ACCENT },
+                  class: 'ls-range',
+                  style: { '--ls-p': opOf(key) + '%' },
                   onInput: event => setOp(key, Number(event.target.value)),
                 }),
-                h('span', {
-                  style: {
-                    minWidth: '36px',
-                    textAlign: 'right',
-                    fontSize: '11px',
-                    opacity: '.6',
-                    fontVariantNumeric: 'tabular-nums',
-                  },
-                }, opOf(key) + '%'),
+                h('span', { class: 'ls-val', style: { minWidth: '34px' } }, opOf(key) + '%'),
               ]),
             ]),
           )), '图层顺序 背景封面 频谱光晕 侧光 颗粒噪点 不透明度');
+        node.__lsKeys = ['bgOrder', 'layerOpacity'];
+        return node;
       };
 
-      const divider = () => h('div', { style: { height: '1px', background: 'rgba(128,128,128,.2)' } });
+      // 内联输入框：回车确认、Esc 取消，挂上去就聚焦并全选（默认名是「预设 N」，
+      // 直接打字就能盖掉）。用 onVnodeMounted 而不是函数式 ref —— 函数 ref 每次
+      // 重渲染都会换一个新箭头，Vue 会先解绑再绑一次，等于每敲一个字就重选一遍
+      const nameInput = (onDone, onCancel) =>
+        h('div', { class: 'ls-naming' }, [
+          h('input', {
+            class: 'ls-input',
+            value: naming.name,
+            placeholder: '给它起个名字',
+            maxlength: 24,
+            onInput: event => { naming.name = event.target.value; },
+            onKeydown: event => {
+              if (event.key === 'Enter') { event.preventDefault(); onDone(); }
+              if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
+            },
+            onVnodeMounted: el => { try { el.focus(); el.select(); } catch (error) {} },
+          }),
+          h('button', { type: 'button', class: 'ls-pill primary', onClick: onDone }, '确定'),
+          h('button', { type: 'button', class: 'ls-pill', onClick: onCancel }, '取消'),
+        ]);
 
       const presetRow = () => {
         const pill = (preset, removable) => {
           const active = isActivePreset(preset);
-          return h('div', { key: preset.id, style: { display: 'flex', alignItems: 'center' } }, [
+          if (naming.open && naming.mode === 'rename' && naming.id === preset.id) {
+            return h('div', { key: preset.id, class: 'ls-naming' }, [nameInput(commitNaming, cancelNaming)]);
+          }
+          return h('div', { key: preset.id, class: 'ls-pill-group' }, [
             h('button', {
               type: 'button',
+              class: 'ls-pill' + (active ? ' on' : '') + (removable ? ' ls-pill-l' : ''),
+              title: active ? '当前预设：' + preset.name : '套用「' + preset.name + '」',
               onClick: () => applyPreset(preset),
-              style: {
-                padding: '5px 11px',
-                borderRadius: removable ? '999px 0 0 999px' : '999px',
-                border: '1px solid ' + (active ? ACCENT : 'rgba(128,128,128,.35)'),
-                background: active ? ACCENT : 'transparent',
-                color: active ? '#fff' : 'inherit',
-                font: 'inherit',
-                fontSize: '12px',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              },
             }, preset.name),
+            // 内置预设不给改名/删：它们是代码里的四套底子，改了下次更新就没了
             removable
               ? h('button', {
                 type: 'button',
+                class: 'ls-pill ls-pill-x',
+                title: '重命名',
+                onClick: () => beginRename(preset),
+              }, '✎')
+              : null,
+            removable
+              ? h('button', {
+                type: 'button',
+                class: 'ls-pill ls-pill-x',
                 title: '删除这个预设',
                 onClick: () => removePreset(preset.id),
-                style: {
-                  padding: '5px 9px',
-                  borderRadius: '0 999px 999px 0',
-                  border: '1px solid rgba(128,128,128,.35)',
-                  borderLeft: 'none',
-                  background: 'transparent',
-                  color: 'inherit',
-                  font: 'inherit',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                  opacity: '.6',
-                },
               }, '×')
               : null,
           ]);
         };
 
-        return tag(h('div', {
-          style: { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' },
-        }, [
+        const cur = activePreset();
+        const head = h('div', { class: 'ls-preset-head' }, [
+          '当前 ',
+          h('b', null, cur ? cur.name : '未保存'),
+          isDirty() ? '· 有改动未保存' : '· 与预设一致',
+        ]);
+
+        const line = h('div', { class: 'ls-preset-line' }, [
           ...BUILTIN_PRESETS.map(preset => pill(preset, false)),
           ...customPresets.map(preset => pill(preset, true)),
           // 有未保存的改动时出现
           isDirty()
             ? h('button', {
               type: 'button',
+              class: 'ls-pill primary',
               title: '把当前设置保存到选中的预设（内置预设会另存为新预设）',
               onClick: saveToActive,
-              style: {
-                padding: '5px 13px',
-                borderRadius: '999px',
-                border: 'none',
-                background: ACCENT,
-                color: '#fff',
-                font: 'inherit',
-                fontSize: '12px',
-                fontWeight: '600',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              },
             }, '保存')
             : null,
           h('button', {
             type: 'button',
+            class: 'ls-pill dash',
             title: '把当前设置存为新预设',
             onClick: savePreset,
-            style: {
-              width: '30px',
-              height: '26px',
-              borderRadius: '999px',
-              border: '1px dashed rgba(128,128,128,.5)',
-              background: 'transparent',
-              color: 'inherit',
-              font: 'inherit',
-              fontSize: '15px',
-              lineHeight: '1',
-              cursor: 'pointer',
-              opacity: '.8',
-            },
-          }, '+'),
-        ]), '预设 新建 保存 删除 内置 自定义');
+          }, '+ 新建'),
+        ]);
+
+        // 新建时的输入框另起一行：挤在胶囊堆里只剩 100px 宽，名字一长就被截成省略号
+        return tag(h('div', { class: 'ls-preset-block' }, [
+          head,
+          line,
+          naming.open && naming.mode === 'new' ? nameInput(commitNaming, cancelNaming) : null,
+        ]), '预设 新建 保存 删除 内置 自定义 命名');
       };
 
       // —— 预设导入 / 导出 ——
@@ -1282,18 +1389,8 @@ export function activate(ctx) {
       const ioBtn = (text, onClick, primary) =>
         h('button', {
           type: 'button',
+          class: 'ls-pill' + (primary ? ' primary' : ''),
           onClick,
-          style: {
-            padding: '5px 12px',
-            borderRadius: '999px',
-            border: primary ? 'none' : '1px solid rgba(128,128,128,.35)',
-            background: primary ? ACCENT : 'transparent',
-            color: primary ? '#fff' : 'inherit',
-            font: 'inherit',
-            fontSize: '12px',
-            cursor: 'pointer',
-            opacity: primary ? '1' : '.85',
-          },
         }, text);
 
       const copyText = async text => {
@@ -1386,40 +1483,29 @@ export function activate(ctx) {
         io.msg = '已导入 ' + added + ' 个预设';
       };
 
-      const presetIo = () => tag(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '2px' } }, [
-        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, [
+      const presetIo = () => tag(h('div', { class: 'ls-io' }, [
+        h('div', { class: 'ls-io-bar' }, [
           ioBtn('导出 JSON', openExport),
           ioBtn('导入 JSON', () => {
             io.mode = io.mode === 'import' ? '' : 'import';
             io.msg = '';
             if (io.mode === 'import') io.text = '';
           }),
-          io.msg ? h('span', { style: { fontSize: '11px', opacity: '.6' } }, io.msg) : null,
+          io.msg ? h('span', { class: 'ls-note', style: { padding: '0' } }, io.msg) : null,
         ]),
         io.mode
           ? h('textarea', {
+            class: 'ls-area',
             value: io.text,
             readOnly: io.mode === 'export',
-            rows: 7,
+            rows: 6,
             spellcheck: false,
             onInput: event => { io.text = event.target.value; },
             onClick: event => { if (io.mode === 'export') event.target.select(); },
-            style: {
-              width: '100%',
-              boxSizing: 'border-box',
-              resize: 'vertical',
-              padding: '8px 10px',
-              borderRadius: '10px',
-              border: '1px solid rgba(128,128,128,.35)',
-              background: 'rgba(128,128,128,.08)',
-              color: 'inherit',
-              font: '11px/1.5 ui-monospace,Consolas,monospace',
-              outline: 'none',
-            },
           })
           : null,
         io.mode === 'export'
-          ? h('div', { style: { display: 'flex', gap: '8px' } }, [
+          ? h('div', { class: 'ls-io-bar' }, [
             ioBtn('复制全部', async () => {
               const ok = await copyText(io.text);
               io.msg = ok ? '已复制，直接粘贴给别人就行' : '复制被拒绝，请点文本框手动 Ctrl+C';
@@ -1428,7 +1514,7 @@ export function activate(ctx) {
           ])
           : null,
         io.mode === 'import'
-          ? h('div', { style: { display: 'flex', gap: '8px' } }, [
+          ? h('div', { class: 'ls-io-bar' }, [
             ioBtn('导入', doImport, true),
             ioBtn('取消', () => { io.mode = ''; io.msg = ''; }),
           ])
@@ -1448,173 +1534,40 @@ export function activate(ctx) {
       };
 
       const healthBlock = () =>
-        tag(h('div', { style: { display: 'grid', gap: '5px', fontSize: '11px', marginTop: '2px' } }, [
-          h('div', { style: { opacity: '.7' } }, [
-            '浮窗运行状态：',
+        tag(h('div', { class: 'ls-health' }, [
+          h('div', null, [
+            '浮窗运行状态 ',
             health.tick
-              ? h('span', { style: { color: '#ff6b6b', fontWeight: '600' } }, '渲染异常')
-              : h('span', { style: { color: '#39d98a', fontWeight: '600' } }, '正常'),
+              ? h('b', { style: { color: '#ff7b7b' } }, '渲染异常')
+              : h('b', { style: { color: '#3ddc8a' } }, '正常'),
           ]),
           health.tick
-            ? h('div', { style: { color: '#ff9b9b', lineHeight: '1.5', wordBreak: 'break-word' } },
+            ? h('div', { style: { color: '#ff9b9b', wordBreak: 'break-word' } },
               health.tick.msg + (health.tick.at ? '（' + ago(health.tick.at) + '）' : ''))
             : null,
           health.tick
             ? h('button', {
               type: 'button',
+              class: 'ls-pill',
+              style: { justifySelf: 'start', marginTop: '2px' },
               onClick: () => {
                 health.tick = null;
                 try { ctx.storage.set('tickError', null).catch(() => {}); } catch (error) {}
               },
-              style: {
-                justifySelf: 'start',
-                padding: '3px 10px',
-                borderRadius: '999px',
-                border: '1px solid rgba(128,128,128,.35)',
-                background: 'transparent',
-                color: 'inherit',
-                font: 'inherit',
-                fontSize: '11px',
-                cursor: 'pointer',
-              },
             }, '清除提示')
             : null,
           health.chars
-            ? h('div', {
-              style: { opacity: '.7', lineHeight: '1.5' },
-            }, health.chars.has
+            ? h('div', null, health.chars.has
               ? '当前歌曲：有逐字时间轴'
               : (draft.charMode === 'always'
                 ? '当前歌曲：没有逐字时间轴 — 已按「始终」模式均分模拟逐字'
                 : '当前歌曲：没有逐字时间轴 — 逐字样式（渐变/描边/跳字）不会生效'))
-            : h('div', { style: { opacity: '.45' } }, '逐字检测：等待播放'),
+            : h('div', { style: { color: 'rgba(255,255,255,.4)' } }, '逐字检测：等待播放'),
         ]), '运行状态 异常 自检 逐字 时间轴');
 
-      const groupHeaderNode = (text, open, onToggle, keys) => {
-        const list = keys || [];
-        const dirty = list.some(key => draft[key] !== DEFAULTS[key]);
-        return h('div', {
-          onClick: onToggle,
-          'data-ls-group': text,
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            margin: '10px 0 -2px',
-            cursor: 'pointer',
-            userSelect: 'none',
-          },
-        }, [
-          h('span', {
-            style: {
-              fontSize: '11px',
-              fontWeight: '600',
-              letterSpacing: '.08em',
-              color: 'rgba(150,150,170,.95)',
-              whiteSpace: 'nowrap',
-            },
-          }, text),
-          h('div', { style: { flex: '1', height: '1px', background: 'rgba(128,128,128,.18)' } }),
-          // 本组改过才出现：一键把这组推回默认，不用一项一项点
-          dirty
-            ? h('button', {
-              type: 'button',
-              title: '本组恢复默认',
-              onClick: event => {
-                event.stopPropagation();
-                list.forEach(key => { draft[key] = DEFAULTS[key]; });
-                queueSave();
-              },
-              style: {
-                padding: '0 7px',
-                height: '17px',
-                borderRadius: '999px',
-                border: '1px solid rgba(128,128,128,.32)',
-                background: 'transparent',
-                color: 'inherit',
-                font: 'inherit',
-                fontSize: '10px',
-                lineHeight: '15px',
-                opacity: '.6',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              },
-            }, '重置')
-            : null,
-          h('span', {
-            style: {
-              fontSize: '10px',
-              opacity: '.5',
-              display: 'inline-block',
-              transform: open ? 'rotate(90deg)' : 'none',
-              transition: 'transform .16s ease',
-            },
-          }, '▶'),
-        ]);
-      };
-
-      const searchBar = titles =>
-        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, [
-          h('input', {
-            type: 'text',
-            placeholder: '搜索设置，例如「模糊」「颜色」',
-            value: search.value,
-            onInput: event => { search.value = event.target.value; },
-            style: {
-              flex: '1',
-              boxSizing: 'border-box',
-              padding: '6px 10px',
-              borderRadius: '9px',
-              border: '1px solid rgba(128,128,128,.3)',
-              background: 'rgba(128,128,128,.08)',
-              color: 'inherit',
-              font: 'inherit',
-              fontSize: '12px',
-              outline: 'none',
-            },
-          }),
-          search.value
-            ? h('button', {
-              type: 'button',
-              onClick: () => { search.value = ''; },
-              style: {
-                padding: '5px 11px',
-                borderRadius: '999px',
-                border: '1px solid rgba(128,128,128,.35)',
-                background: 'transparent',
-                color: 'inherit',
-                font: 'inherit',
-                fontSize: '12px',
-                cursor: 'pointer',
-              },
-            }, '清除')
-            : h('button', {
-              type: 'button',
-              title: '全部展开 / 收起',
-              onClick: () => {
-                const anyOpen = Object.keys(collapsed).some(key => collapsed[key] !== true);
-                Object.keys(collapsed).forEach(key => { collapsed[key] = anyOpen; });
-                if (!Object.keys(collapsed).length) {
-                  titles.forEach(key => { collapsed[key] = true; });
-                }
-              },
-              style: {
-                padding: '5px 11px',
-                borderRadius: '999px',
-                border: '1px solid rgba(128,128,128,.35)',
-                background: 'transparent',
-                color: 'inherit',
-                font: 'inherit',
-                fontSize: '12px',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              },
-            }, '全收起'),
-        ]);
-
-      // 把扁平的 items 拆成「分组 → 条目」，顺便做折叠与搜索
-      // 分组的键要递归收集：有些项是包了一层的块（弹簧、缓动曲线、图层顺序），
-      // 只看顶层节点会漏掉里面那几项，组重置就只重置一半
+// 把扁平的 items 拆成「分组 → 条目」。分组是总览里的一格，也是详情页的一屏；
+      // 键要递归收集（有些项包了一层：弹簧参数、缓动曲线、图层顺序），
+      // 只看顶层节点会漏掉里面那几项，「重置本组」就只重置一半
       const collectKeys = (node, out) => {
         if (!node || typeof node !== 'object') return out;
         if (Array.isArray(node)) {
@@ -1627,8 +1580,7 @@ export function activate(ctx) {
         return out;
       };
 
-      const renderGroups = nodes => {
-        const q = String(search.value || '').trim().toLowerCase();
+      const splitGroups = nodes => {
         const groups = [];
         let cur = { title: null, items: [] };
         nodes.forEach(node => {
@@ -1641,86 +1593,259 @@ export function activate(ctx) {
           cur.items.push(node);
         });
         if (cur.title || cur.items.length) groups.push(cur);
-
-        const out = [];
-        groups.forEach(group => {
-          const key = group.title || '_';
-          let list = group.items;
-          if (q) {
-            list = list.filter(node => node.__lsText && node.__lsText.indexOf(q) >= 0);
-            if (!list.length) return;
-          }
-          const open = q ? true : collapsed[key] !== true;
+        return groups.map(group => {
           const keys = collectKeys(group.items, []);
-          if (group.title) {
-            out.push(groupHeaderNode(group.title, open, () => {
-              // 注意：之前写成 !(collapsed[key] !== true)，展开态 undefined → 结果恒为 false，
-              // 等于永远只写"展开"，所以点了没反应。这里直接显式判断。
-              collapsed[key] = collapsed[key] === true ? false : true;
-            }, keys));
-          }
-          if (open) out.push(h('div', { style: { display: 'grid', gap: '10px' } }, list));
+          // 去重：field() 把 control 的键挂到了自己身上，control 又是它的子节点
+          return { ...group, keys: keys.filter((key, i) => keys.indexOf(key) === i) };
         });
-        if (!out.length) out.push(sub('没有匹配的设置项，换个关键词试试'));
-        return out;
       };
 
-      // 分组目录：十几组折叠起来之后，光看标题找东西太累。
-      // 点一下 = 只展开这一组，并滚到它的位置
-      const groupJump = titles => {
-        if (!titles.length) return null;
-        return h('div', {
-          style: {
-            display: 'flex',
-            gap: '6px',
-            overflowX: 'auto',
-            paddingBottom: '2px',
-            scrollbarWidth: 'none',
-            // 右边淡出：13 个分组在 420px 里放不下，硬切一个半截的胶囊
-            // 看起来像画坏了。渐变一蒙，就知道"还能往右滑"
-            maskImage: 'linear-gradient(to right, #000 88%, transparent 100%)',
-            WebkitMaskImage: 'linear-gradient(to right, #000 88%, transparent 100%)',
-          },
-        }, titles.map(title =>
-          h('button', {
-            type: 'button',
-            onClick: () => {
-              if (search.value) search.value = '';
-              titles.forEach(item => { collapsed[item] = item !== title; });
-              setTimeout(() => {
-                const el = document.querySelector('[data-ls-group="' + title + '"]');
-                if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
-              }, 40);
+      const icon = name => h('svg', {
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.7',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      }, [h('path', { d: GROUP_ICONS[name] || GROUP_ICONS.info })]);
+
+      // —— 总览格子里那句摘要 ——
+      // 一格只放得下一句「主值」加一句「细节」，所以这里的活是"挑最该看的那个数"：
+      // 窗口看背景不透明度、频谱看形态、3D 看开关、其他看运行状态。
+      // 全部按 draft 现算，不写死文案 —— 格子里显示什么，点进去就是什么
+      const FONT_NAME = { system: '默认', yahei: '黑体', song: '宋体', kai: '楷体', round: '圆体' };
+      const ALIGN_NAME = { center: '居中', left: '左对齐' };
+      const LAYOUT_NAME = { continuous: '连续', fixed: '固定行槽' };
+      const EASE_NAME = { spring: '弹簧', out: '缓出', linear: '线性', in: '缓入', inout: '双缓', sharp: '急停', elastic: '弹性', custom: '自定义' };
+      const SPEC_NAME = { wave: '波浪', bars: '柱形', ring: '圆环', off: '关闭' };
+      const INTER_NAME = { dots: '三个点', line: '一条线', off: '不显示' };
+      const TRANS_NAME = { off: '不显示', cur: '当前行', all: '全部' };
+      const CHAR_NAME = { fill: '渐变', stroke: '描边', jump: '跳字' };
+      const COLOR_NAME = { accent: '封面色', gray: '灰阶', custom: '自定义' };
+      const SIDE_NAME = { ticks: '刻度', beam: '边缘光' };
+      const SIDE_COLOR_NAME = { spec: '频谱色', cover: '封面色', custom: '自定义' };
+      const GLOW_NAME = { line: '整句辉光', char: '逐字辉光', off: '无辉光' };
+      const pick = (map, key) => (map[key] !== undefined ? map[key] : String(key || '—'));
+      const onOff = v => (v ? '开' : '关');
+      const degOf = v => {
+        const n = Number(v) || 0;
+        return (n > 0 ? '+' : '') + n + '°';
+      };
+      const ICON_OF = {
+        '预设': 'star', '窗口': 'window', '封面': 'disc', '排版': 'align', '内容': 'type',
+        '动效': 'zap', '文字样式': 'sliders', '3D 歌词': 'cube', '频谱': 'wave', '侧边': 'panel',
+        '图层顺序': 'layers', '播放控制条': 'play', '其他': 'info',
+      };
+
+      const activePreset = () => {
+        const id = ui.activePresetId;
+        return BUILTIN_PRESETS.find(item => item.id === id)
+          || customPresets.find(item => item.id === id)
+          || null;
+      };
+
+      const TILE_INFO = {
+        '预设': () => {
+          const cur = activePreset();
+          return {
+            // 一套都没套过时，draft 就是 DEFAULTS，写「未保存」会让人以为丢了东西
+            big: cur ? cur.name : (isDirty() ? '未保存' : '默认外观'),
+            sub: '内置 ' + BUILTIN_PRESETS.length + ' 套 · 自建 ' + customPresets.length + ' 套',
+          };
+        },
+        '窗口': () => ({
+          big: draft.bgOpacity + '%',
+          sub: '不透明 · 标题' + (draft.metaShow === false ? '关' : ' ' + draft.metaSize + 'px'),
+        }),
+        '封面': () => ({
+          big: '背景' + onOff(draft.bgCover),
+          sub: '角标 ' + (draft.cornerCover ? draft.cornerCoverSize + 'px' : '关')
+            + ' · 主图 ' + (draft.coverStage ? draft.coverStageCol + '%' : '关'),
+        }),
+        '排版': () => ({
+          big: pick(LAYOUT_NAME, draft.layoutMode) + ' · ' + pick(ALIGN_NAME, draft.lyricAlign),
+          sub: (Number(draft.lineGap) / 100).toFixed(2) + '× 行距 · ' + pick(FONT_NAME, draft.fontFamily),
+        }),
+        '内容': () => ({
+          big: '间奏 ' + pick(INTER_NAME, draft.interludeStyle),
+          sub: '翻译 ' + pick(TRANS_NAME, draft.transMode) + ' · 逐字 ' + pick(CHAR_NAME, draft.charStyle),
+        }),
+        '动效': () => {
+          const on = [
+            draft.lineEnter ? '入场' : '',
+            draft.breath ? '呼吸' : '',
+            draft.floatOn ? '浮动' : '',
+            draft.fanOn ? '扇形' : '',
+            draft.pulseOn ? '脉冲' : '',
+          ].filter(Boolean);
+          return { big: pick(EASE_NAME, draft.scrollEase), sub: on.length ? on.join(' · ') : '全部关闭' };
+        },
+        '文字样式': () => ({
+          big: pick(GLOW_NAME, draft.lineGlow),
+          sub: '已唱 ' + pick(COLOR_NAME, draft.playedColorMode) + ' · 模糊 ' + (Number(draft.rowBlur) || 0) + '%',
+        }),
+        '3D 歌词': () => ({
+          big: draft.d3On ? '开启' : '关闭',
+          sub: 'X ' + degOf(draft.d3Xb) + ' · Y ' + degOf(draft.d3Yb) + ' · Z ' + degOf(draft.d3Zb),
+        }),
+        '频谱': () => ({
+          big: pick(SPEC_NAME, draft.spectrumStyle),
+          sub: pick(COLOR_NAME, draft.specColorMode) + ' · 高 ' + draft.spectrumHeight + '%',
+        }),
+        '侧边': () => ({
+          big: draft.sideBars ? pick(SIDE_NAME, draft.sideMode) : '关闭',
+          sub: draft.sideBars
+            ? (draft.sideMode === 'ticks' ? draft.tickCount + ' 条 · ' : '厚 ' + draft.sideWidth + 'px · ')
+              + pick(SIDE_COLOR_NAME, draft.sideColorMode)
+            : '不显示律动',
+        }),
+        '图层顺序': () => ({
+          big: visibleOrder().length + ' 层',
+          sub: visibleOrder().map(key => BG_LABELS[key]).join(' › '),
+        }),
+        '播放控制条': () => ({
+          big: draft.ctrlShow ? '显示' : '隐藏',
+          sub: '位置 ' + Math.round(draft.ctrlX) + ', ' + Math.round(draft.ctrlY) + ' · ' + draft.ctrlScale + '%',
+        }),
+        '其他': () => ({
+          big: health.tick ? '异常' : '正常',
+          sub: '进度条 ' + onOff(draft.progress) + ' · 穿透 ' + onOff(draft.clickThrough),
+        }),
+      };
+
+      const segDirty = group => group.keys.filter(key => !sameVal(draft[key], DEFAULTS[key]));
+
+      const searchInput = () =>
+        h('input', {
+          type: 'text',
+          class: 'ls-search',
+          placeholder: '搜索设置…',
+          value: search.value,
+          onInput: event => { search.value = event.target.value; },
+        });
+
+      // 便当总览：13 组各占一格，先把「现在是什么样」摊在明面上，
+      // 想改哪一组再点进去 —— 比把几十行控件摞成一根长条好找
+      const bentoNode = groups => h('div', { class: 'ls-bento' },
+        groups.map(group => {
+          const info = TILE_INFO[group.title] ? TILE_INFO[group.title]() : { big: '', sub: '' };
+          const dirty = segDirty(group);
+          const hero = group.title === '预设';
+          const open = () => { search.value = ''; view.value = group.title; };
+          return h('div', {
+            key: group.title,
+            class: 'ls-tile' + (hero ? ' is-hero' : ''),
+            role: 'button',
+            tabindex: '0',
+            title: group.title + ' · ' + group.keys.length + ' 项',
+            onClick: open,
+            onKeydown: event => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
             },
-            style: {
-              flex: '0 0 auto',
-              padding: '3px 10px',
-              borderRadius: '999px',
-              border: '1px solid rgba(128,128,128,.28)',
-              background: 'transparent',
-              color: 'inherit',
-              font: 'inherit',
-              fontSize: '11px',
-              opacity: '.7',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            },
-          }, title)));
+          }, [
+            h('div', { class: 'ls-tile-h' }, [icon(ICON_OF[group.title] || 'info'), h('span', null, group.title)]),
+            dirty.length ? h('span', { class: 'ls-tile-dot' }) : null,
+            h('div', {
+              class: 'ls-tile-big',
+              style: group.title === '其他' ? { color: health.tick ? '#ff7b7b' : '#3ddc8a' } : null,
+            }, info.big),
+            // 四套内置预设直接在总览里能套：这一格空着也是空着，
+            // 而「换一套观感」是进来之后最常做的第一件事
+            hero
+              ? h('div', { class: 'ls-preset-mini' }, BUILTIN_PRESETS.map(preset => {
+                const on = isActivePreset(preset);
+                return h('button', {
+                  key: preset.id,
+                  type: 'button',
+                  class: 'ls-mini-row' + (on ? ' on' : ''),
+                  title: '套用「' + preset.name + '」',
+                  onClick: event => { event.stopPropagation(); applyPreset(preset); },
+                }, [
+                  h('i', { style: { background: preset.data && preset.data.lyricColor ? preset.data.lyricColor : '#888' } }),
+                  h('span', null, preset.name),
+                  on ? h('em', null, '当前') : null,
+                ]);
+              }))
+              : null,
+            h('div', { class: 'ls-tile-sm', title: info.sub }, info.sub),
+          ]);
+        }));
+
+      const homeNode = groups => {
+        const q = String(search.value || '').trim().toLowerCase();
+        const changed = groups.reduce((n, group) => n + segDirty(group).length, 0);
+        return h('div', { class: 'ls-home' }, [
+          h('div', { class: 'ls-top' }, [
+            h('div', { class: 'ls-head-txt' }, [
+              h('div', { class: 'ls-title' }, '词幕设置'),
+              h('div', { class: 'ls-sub' }, changed
+                ? '已改 ' + changed + ' 项 · 自动保存'
+                : groups.length + ' 组 · 点一下进去调'),
+            ]),
+            h('div', { class: 'ls-spacer' }),
+            searchInput(),
+          ]),
+          q ? resultsNode(groups) : bentoNode(groups),
+        ]);
+      };
+
+      // 搜索结果沿用旧的「按分组分段」，但只在总览里出现：
+      // 详情页里再放一个搜索框，会把「只看这一组」的边界搞糊
+      const resultsNode = groups => {
+        const q = String(search.value || '').trim().toLowerCase();
+        const out = [];
+        let total = 0;
+        groups.forEach(group => {
+          const list = group.items.filter(node => node.__lsText && node.__lsText.indexOf(q) >= 0);
+          if (!list.length) return;
+          total += list.length;
+          out.push(h('div', { class: 'ls-group-label' }, group.title + ' · ' + list.length));
+          out.push(h('div', { class: 'ls-card' }, list));
+        });
+        if (!total) out.push(h('div', { class: 'ls-empty' }, '没有匹配的设置项，换个关键词试试'));
+        return h('div', { class: 'ls-scroll' }, out);
+      };
+
+      const detailNode = groups => {
+        const group = groups.find(item => item.title === view.value) || groups[0];
+        const dirty = segDirty(group);
+        return h('div', { class: 'ls-detail' }, [
+          h('div', { class: 'ls-top' }, [
+            h('button', {
+              type: 'button',
+              class: 'ls-back',
+              onClick: () => { view.value = 'home'; },
+            }, '← 返回'),
+            h('div', { class: 'ls-head-txt' }, [
+              h('div', { class: 'ls-title' }, group.title),
+              h('div', { class: 'ls-sub' }, group.title === '预设'
+                ? '内置 ' + BUILTIN_PRESETS.length + ' 套 · 自建 ' + customPresets.length + ' 套'
+                : group.keys.length + ' 项'
+                  + (dirty.length ? ' · 已改 ' + dirty.length + ' 项' : ' · 未改动')),
+            ]),
+            h('div', { class: 'ls-spacer' }),
+            // 本组改过才出现：一键把这组推回默认，不用一项一项点
+            dirty.length
+              ? h('button', {
+                type: 'button',
+                class: 'ls-ghost',
+                title: '把这一组的 ' + group.keys.length + ' 项全部恢复默认',
+                onClick: () => {
+                  group.keys.forEach(key => { draft[key] = cloneDefault(key); });
+                  queueSave();
+                },
+              }, '重置本组')
+              : null,
+          ]),
+          h('div', { class: 'ls-scroll' }, [h('div', { class: 'ls-card' }, group.items)]),
+        ]);
       };
 
       const colorPicker = key => {
         const node = h('input', {
           type: 'color',
+          class: 'ls-color',
           value: draft[key],
-          style: {
-            width: '40px',
-            height: '26px',
-            padding: '0',
-            border: '1px solid rgba(140,140,160,.45)',
-            borderRadius: '7px',
-            background: 'transparent',
-            cursor: 'pointer',
-          },
           onInput: event => {
             draft[key] = String(event.target.value || '');
             queueSave();
@@ -1744,6 +1869,11 @@ export function activate(ctx) {
           groupTitle('预设'),
           presetRow(),
           presetIo(),
+          tag(h('div', { class: 'ls-note' },
+            '一套预设 = 一整份外观快照（排版、歌词、频谱、背景光）。'
+            + '窗口类偏好 —— 字号、行距、字体、对齐、控制条位置 —— 不进预设，'
+            + '换一套不会把你的习惯也换掉。内置四套不能改名或删除，自建的可以。'),
+          '预设 说明 快照 内置 自建'),
 
           groupTitle('窗口'),
           toggle('windowEdit', '编辑窗口', '开启后顶部出现拖拽条、右下出现缩放手柄；关闭时窗口锁定'),
@@ -2207,7 +2337,7 @@ export function activate(ctx) {
           showSide && sideStyle === 'beam' ? subField('辉光扩散', slider('sideGlow', 0, 40, 2, v => v + 'px'), '光向外散开的范围，越大越像氛围灯') : null,
 
           groupTitle('图层顺序'),
-          tag(h('div', { style: { fontSize: '11px', opacity: '.5', marginBottom: '2px' } },
+          tag(h('div', { class: 'ls-note' },
             '从上到下 = 从底到顶，下面的压住上面的。↑ ↓ 调顺序，滑块是这一层的不透明度。'), '图层顺序 说明'),
           orderBlock(),
 
@@ -2217,26 +2347,18 @@ export function activate(ctx) {
           draft.ctrlShow ? subField('控制条大小', slider('ctrlScale', 60, 200, 5, v => v + '%')) : null,
           draft.ctrlShow ? indent(toggle('ctrlEdit', '编辑位置', '开启后窗口里出现十字辅助线，拖动控制条对准中心后点保存') ) : null,
           draft.ctrlShow
-            ? h('div', { style: { display: 'flex', justifyContent: 'flex-end' } }, [
+            ? tag(h('div', { style: { display: 'flex', justifyContent: 'flex-end', padding: '2px 0 10px' } }, [
               h('button', {
                 type: 'button',
+                class: 'ls-pill',
+                title: '把控制条放回正下方（50%, 93%）',
                 onClick: () => {
                   draft.ctrlX = 50;
                   draft.ctrlY = 93;
                   queueSave();
                 },
-                style: {
-                  padding: '4px 12px',
-                  borderRadius: '999px',
-                  border: '1px solid rgba(128,128,128,.35)',
-                  background: 'transparent',
-                  color: 'inherit',
-                  font: 'inherit',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                },
               }, '重置位置'),
-            ])
+            ]), '重置位置 控制条 归位')
             : null,
 
           groupTitle('其他'),
@@ -2246,18 +2368,22 @@ export function activate(ctx) {
           sub('修改后自动保存，浮窗 1~2 秒内生效。'),
         ];
 
-        const titles = items.filter(node => node && node.__lsTitle !== undefined).map(node => node.__lsTitle);
+        const groups = splitGroups(items);
+        const inDetail = view.value !== 'home' && groups.some(group => group.title === view.value);
 
-        // 首次进面板：只展开「预设」，其余折叠。之后再进来沿用用户上一次的手动状态
-        if (!collapsedInit && titles.length) {
-          collapsedInit = true;
-          titles.forEach(title => { if (title !== '预设') collapsed[title] = true; });
-        }
-
-        return h('div', {
-          class: 'ls-panel',
-          style: { display: 'grid', gap: '12px', padding: '4px 2px' },
-        }, [searchBar(titles), groupJump(titles), ...renderGroups(items)]);
+        return h('div', { class: 'ls-panel' }, [
+          // 底色跟着正在放的那张封面：虚化铺底 + 封面主色做一角光晕。
+          // 拿不到封面（没在播、跨域）就只剩两层主题色的光，照样能看
+          h('div', { class: 'ls-bg' }, [
+            cover.url
+              ? h('div', { class: 'ls-bg-cover', style: { backgroundImage: 'url("' + cover.url + '")' } })
+              : null,
+            h('div', { class: 'ls-bg-a', style: cover.tint ? { '--ls-tint': cover.tint } : null }),
+            h('div', { class: 'ls-bg-b' }),
+            h('div', { class: 'ls-veil' }),
+          ]),
+          inDetail ? detailNode(groups) : homeNode(groups),
+        ]);
       };
     },
   });
