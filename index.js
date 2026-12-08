@@ -534,13 +534,13 @@ const PANEL_CSS = `
   font-size:13px;line-height:1.4}
 .ls-panel *{box-sizing:border-box}
 .ls-panel button{font:inherit;color:inherit}
-.ls-bg{position:absolute;inset:0;z-index:-1;overflow:hidden;background:#141318}
-.ls-bg-cover{position:absolute;inset:-60px;background-size:cover;background-position:center;
-  filter:blur(46px) saturate(210%) brightness(1.02);transform:scale(1.3);opacity:.58}
-.ls-bg-a,.ls-bg-b{position:absolute;width:440px;height:440px;border-radius:50%;filter:blur(44px);opacity:.55}
-.ls-bg-a{left:-130px;top:-190px;background:radial-gradient(circle,var(--ls-tint,#f0384a),transparent 68%)}
-.ls-bg-b{right:-150px;bottom:-210px;background:radial-gradient(circle,rgba(74,108,240,.8),transparent 68%)}
-.ls-veil{position:absolute;inset:0;background:linear-gradient(140deg,rgba(14,13,18,.42),rgba(9,9,12,.72))}
+.ls-bg{position:absolute;inset:0;z-index:-1;overflow:hidden;
+  background:radial-gradient(120% 90% at 18% 0%,#1d1a22 0%,#141318 55%,#0f0f13 100%)}
+.ls-bg-a,.ls-bg-b{position:absolute;width:440px;height:440px;border-radius:50%;filter:blur(44px);opacity:.5}
+.ls-bg-a{left:-130px;top:-190px;
+  background:radial-gradient(circle,color-mix(in srgb,var(--ls-a) 84%,transparent),transparent 68%)}
+.ls-bg-b{right:-150px;bottom:-210px;background:radial-gradient(circle,rgba(74,108,240,.72),transparent 68%)}
+.ls-veil{position:absolute;inset:0;background:linear-gradient(140deg,rgba(14,13,18,.34),rgba(9,9,12,.62))}
 
 .ls-home,.ls-detail{position:relative;display:flex;flex-direction:column;height:100%;padding:13px;gap:10px;min-height:0}
 .ls-top{display:flex;align-items:center;gap:8px;flex:0 0 auto;min-height:28px}
@@ -790,48 +790,14 @@ export function activate(ctx) {
       // 弹不出系统输入框，所以只能自己在面板里给一个）。
       // mode: 'new' 新建一个 / 'rename' 改现有那个的名字
       const naming = reactive({ open: false, mode: 'new', id: '', name: '' });
-      const cover = reactive({ url: '', tint: '' });
       // 浮窗把运行异常/逐字检测结果写进 storage，设置面板这边轮询读
       const health = reactive({ tick: null, chars: null, inter: null, frame: null });
       let healthTimer = 0;
-      // 面板的底色跟着正在放的那张封面走（虚化 + 取平均色做光晕）。
-      // 取色失败（跨域封面、canvas 被污染）就退回主题色 —— 面板不能因为拿不到封面就变灰
-      const readCover = () => {
-        try {
-          const np = ctx.nowPlaying;
-          if (!np || typeof np.getSnapshot !== 'function') return;
-          Promise.resolve(np.getSnapshot()).then(snap => {
-            const pb = (snap && snap.playback) || null;
-            const url = (pb && pb.coverUrl) || '';
-            if (!url || url === cover.url) return;
-            cover.url = url;
-            const img = new Image();
-            img.onload = () => {
-              try {
-                const c = document.createElement('canvas');
-                c.width = 8;
-                c.height = 8;
-                const g2 = c.getContext('2d');
-                g2.drawImage(img, 0, 0, 8, 8);
-                const d = g2.getImageData(0, 0, 8, 8).data;
-                let r = 0;
-                let gg = 0;
-                let b = 0;
-                const n = d.length / 4;
-                for (let i = 0; i < d.length; i += 4) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; }
-                r = r / n; gg = gg / n; b = b / n;
-                // 很暗的封面直接把亮度抬上来，否则光晕等于没画
-                const max = Math.max(r, gg, b) || 1;
-                const k = max < 96 ? 96 / max : 1;
-                const cl = v => Math.max(0, Math.min(255, Math.round(v * k)));
-                cover.tint = 'rgba(' + cl(r) + ',' + cl(gg) + ',' + cl(b) + ',.9)';
-              } catch (error) {}
-            };
-            img.src = url;
-          }).catch(() => {});
-        } catch (error) {}
-      };
-      readCover();
+      // 面板背景是固定的，不再跟着「正在放的那张封面」走。
+      // 旧版会读封面、画到 8×8 画布上取平均色，铺一层虚化封面 + 一角同色光晕 ——
+      // 于是换一首歌整个设置面板换一种颜色，深色主题下尤其晃眼；
+      // 设置面板是"工具"，不该被正在放的内容牵着变。现在底色只有暗底 + 主题色光晕。
+      // （连带删掉的不只是取色那几十行：canvas / Image / 跨域污染那套兜底也一起没了）
 
       const readHealth = () => {
         try {
@@ -1201,6 +1167,13 @@ export function activate(ctx) {
           }, option.label)));
         node.__lsKeys = [key];
         node.__lsBlock = true;
+        // 预设里存的是枚举值（'beam'），直接写出来是「预设 beam」—— 没人知道那是什么。
+        // 挂个格式化函数把它翻回胶囊上的字（「边缘光」），和当前值用的是同一套说法。
+        // 兜底给 showVal：值不在选项里（老配置里留着的废弃枚举）时不至于变成空。
+        node.__lsFmt = value => {
+          const hit = options.find(option => String(option.value) === String(value));
+          return hit ? hit.label : showVal(value);
+        };
         return node;
       };
 
@@ -2535,13 +2508,10 @@ export function activate(ctx) {
         const inDetail = view.value !== 'home' && groups.some(group => group.title === view.value);
 
         return h('div', { class: 'ls-panel' }, [
-          // 底色跟着正在放的那张封面：虚化铺底 + 封面主色做一角光晕。
-          // 拿不到封面（没在播、跨域）就只剩两层主题色的光，照样能看
+          // 固定底色：暗底 + 两团主题色的光（左上暖、右下冷），跟正在放什么都不相干。
+          // 光晕颜色走 CSS 变量，宿主换主题时跟着变，但换歌不会。
           h('div', { class: 'ls-bg' }, [
-            cover.url
-              ? h('div', { class: 'ls-bg-cover', style: { backgroundImage: 'url("' + cover.url + '")' } })
-              : null,
-            h('div', { class: 'ls-bg-a', style: cover.tint ? { '--ls-tint': cover.tint } : null }),
+            h('div', { class: 'ls-bg-a' }),
             h('div', { class: 'ls-bg-b' }),
             h('div', { class: 'ls-veil' }),
           ]),

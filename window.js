@@ -2713,6 +2713,13 @@ export function activateWindow(ctx) {
           (transMode !== 'off' ? transK * 1.4 : 0) +
           (romaMode !== 'off' || transMode !== 'off' ? 0.2 : 0);
         const fsCap = fixed ? Math.max(9, (slotHpx - 18) / (1.32 + subK)) : Infinity;
+        // 固定行槽的定位是百分比（top: 位置/槽数*100%），posMap 里存的也是「第几格」，
+        // 所以把「离顶多少格」换算成像素时，乘的是**整列的高度**，不是一格的槽高。
+        // 这个名字很容易和循环里那个 boxH（一行文字盒有多高，只管避让预留）混掉 ——
+        // 早先两处引用就写进了循环外面，直接吃到 TDZ：
+        // ReferenceError: Cannot access 'boxH' before initialization（改布局到固定行槽就炸）。
+        // 所以单独起名、单独放这里，别再用 boxH 去指代它。
+        const colHpx = availH;
 
         // 连续模式此前完全不限字号：字号只跟窗口宽度挂钩。窗口一矮，三行内容
         // （当前行还可能折成两行、每行都带译文/罗马音）能顶到可用高度的 1.4–3.5 倍，
@@ -3039,7 +3046,7 @@ export function activateWindow(ctx) {
         const interReady = interProg > 0.9 ? (interProg - 0.9) / 0.1 : 0;
         // 空档那一点换算成"离窗口中线多少 px"：固定行槽是百分比定位，连续模式本来就是 px 偏移
         const gapPx = posMap.has(GAP_KEY)
-          ? (fixed ? ((posMap.get(GAP_KEY) / slotCount) - 0.5) * boxH : posMap.get(GAP_KEY))
+          ? (fixed ? ((posMap.get(GAP_KEY) / slotCount) - 0.5) * colHpx : posMap.get(GAP_KEY))
           : 0;
 
         for (let i = from; i <= to; i++) {
@@ -3321,7 +3328,7 @@ export function activateWindow(ctx) {
           // 收线位移：沿屏幕竖直方向朝空档那一点靠，越靠越淡。
           // 放在 transform 最前面 —— 它是屏幕坐标里的平移，不该被这行自己的旋转带着转
           const rowPx = fixed
-            ? ((((posMap.has(i) ? posMap.get(i) : slotIndex + 0.5) / slotCount) - 0.5) * boxH)
+            ? ((((posMap.has(i) ? posMap.get(i) : slotIndex + 0.5) / slotCount) - 0.5) * colHpx)
             : (posMap.has(i) ? posMap.get(i) : d * rowH);
           // 只走 55%：全走完意味着所有行同时落到同一个点上，过渡中段会糊成一团黑块。
           // 剩下的距离交给淡出 —— 眼睛看到的是「往中间塌、同时化掉」，不是「叠在一起」
