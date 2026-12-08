@@ -3148,24 +3148,44 @@ export function activateWindow(ctx) {
             filters.push('drop-shadow(0 0 12px ' + withAlpha(lyricInk(), 0.6) + ')');
           }
 
+          // 未唱→已唱那条切线的羽化。3% 是相对**文字块自己**的宽度，
+          // 所以长句短句的柔度看起来差不多（几十 px 的短句约 2px，整句约 12px），
+          // 不会像固定 px 那样在短句上糊成一团
+          const wipeMask = r => {
+            const b = Math.max(0, Math.min(100, r * 100));
+            const feather = Math.min(b, 3);
+            return 'linear-gradient(90deg,#000 0%,#000 ' + (b - feather).toFixed(1) +
+              '%,rgba(0,0,0,0) ' + b.toFixed(1) + '%)';
+          };
+
           const body = cs
             ? charLine(cs, ms)
             : isCur
-              ? [
-                // 未唱/已唱两层用同一段文本、同一个容器宽度，断点和字宽天然一致，
-                // 右边那条裁切线才不会错开
-                h('span', { style: { color: ink(), opacity: '.24' } }, text),
+              // 没有逐字时间轴（普通 LRC）时，已唱/未唱只能靠"盖一层 + 裁一刀"：
+              // 底下是整句的淡字，上面是同文本的金色字，按进度从左往右揭开。
+              //
+              // 这两层必须落在**同一个盒子**里。以前已唱层写的是 absolute + left:0 +
+              // width:100%，而它的百分比宽度是按外层 padding box 算的 —— 外面那圈
+              // padding:3px 14px / margin:-3px -14px 是拿来扩大点击热区的，
+              // 于是那层比真正的文字块宽 28px、整体偏了 14px：
+              // 屏幕上就是金色字和灰色字错开一截（重影），裁切线的百分比也跟着跑偏，
+              // 明明唱到一半，金色只走到三分之一。逐字歌词走的是另一条分支，所以只有
+              // 普通 LRC 会这样 —— 用户报的就是这个。
+              // 放进同一个 grid 单元，两层的盒子由布局保证完全一致，百分比裁切才落在字上。
+              ? h('span', { style: { display: 'inline-grid' } }, [
+                h('span', { style: { gridArea: '1 / 1', color: ink(), opacity: '.24' } }, text),
                 h('span', {
                   style: {
-                    position: 'absolute',
-                    left: '0',
-                    top: '0',
-                    width: '100%',
+                    gridArea: '1 / 1',
                     color: lyricInk(),
-                    clipPath: 'inset(0 ' + Math.round((1 - ratio) * 100) + '% 0 0)',
+                    // 切线不是正好落在字与字之间，硬 clip 会把一个字从中间劈成两色，
+                    // 看着像"金的和灰的错开了"。给一点羽化，让金色晕过去
+                    ...(ratio >= 0.995
+                      ? {}
+                      : { maskImage: wipeMask(ratio), WebkitMaskImage: wipeMask(ratio) }),
                   },
                 }, text),
-              ]
+              ])
               : text;
 
           // 余晖层：只叠辉光，不叠字。
