@@ -36,7 +36,7 @@
 <details>
 <summary>设置面板（13 个分组各占一格，先给一句当前状态，点进去只显示这一组）</summary>
 
-<img src="assets/settings.png" width="700" alt="设置面板">
+<img src="assets/settings.png" width="738" alt="设置面板">
 
 </details>
 
