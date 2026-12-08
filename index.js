@@ -901,31 +901,56 @@ export function activate(ctx) {
         if (healthTimer) clearInterval(healthTimer);
       });
 
-      try {
-        Promise.resolve(ctx.storage.get('activePreset'))
-          .then(id => {
-            if (typeof id === 'string' && id) ui.activePresetId = id;
-          })
-          .catch(() => {});
-      } catch (error) {}
+      // 读「选中的是哪套」和「自建预设列表」是两条独立的异步链，谁先落地不一定。
+      // 等两条都回来之后必须对一次账：选中 id 指向一套已经不存在的预设（删过、换过
+      // storage、导入时没指过去）时，面板会退化成"什么都没选中"——抬头写「偏离预设 N 项」、
+      // 保存按钮写「存为新预设」，用户看到的就是"明明在用自己的预设，却说让我存新的"。
+      const readStore = key => {
+        try {
+          const got = ctx.storage.get(key);
+          return Promise.resolve(got).catch(() => null);
+        } catch (error) {
+          return Promise.resolve(null);
+        }
+      };
 
-      try {
-        Promise.resolve(ctx.storage.get('presets'))
-          .then(raw => {
-            let list = raw;
-            if (typeof list === 'string') {
-              try { list = JSON.parse(list); } catch (error) { list = null; }
-            }
-            if (list && !Array.isArray(list) && Array.isArray(list.list)) list = list.list;
-            if (Array.isArray(list)) {
-              list.forEach(item => {
-                // 新格式用 data（全量设置），旧格式用 colors（仅配色），两种都要认
-                if (item && item.id && (item.data || item.colors)) customPresets.push(item);
-              });
-            }
-          })
-          .catch(() => {});
-      } catch (error) {}
+      const loadActive = readStore('activePreset').then(id => {
+        if (typeof id === 'string' && id) ui.activePresetId = id;
+      });
+
+      const loadPresets = readStore('presets').then(raw => {
+        let list = raw;
+        if (typeof list === 'string') {
+          try { list = JSON.parse(list); } catch (error) { list = null; }
+        }
+        if (list && !Array.isArray(list) && Array.isArray(list.list)) list = list.list;
+        if (Array.isArray(list)) {
+          list.forEach(item => {
+            // 新格式用 data（全量设置），旧格式用 colors（仅配色），两种都要认
+            if (item && item.id && (item.data || item.colors)) customPresets.push(item);
+          });
+        }
+      });
+
+      // 悬空的 id 收拾一下：只有一套自建预设时几乎肯定是它，直接接回来；
+      // 多于一套就不猜（猜错比不猜更糟），只把 id 清掉 —— 抬头老实写「默认值」
+      Promise.all([loadActive, loadPresets])
+        .then(() => {
+          const id = ui.activePresetId;
+          if (!id) return;
+          if (BUILTIN_PRESETS.some(item => item.id === id)) return;
+          if (customPresets.some(item => item.id === id)) return;
+          if (customPresets.length === 1) {
+            ui.activePresetId = customPresets[0].id;
+            persistPresets();
+          } else {
+            // 清掉之后顺手写回去：不写的话 storage 里那个死 id 一直在，
+            // 每次打开面板都得再对一次账（结果一样，纯浪费）
+            ui.activePresetId = null;
+            persistPresets();
+          }
+        })
+        .catch(() => {});
 
       try {
         Promise.resolve(ctx.storage.get('settings'))
@@ -951,7 +976,10 @@ export function activate(ctx) {
           ctx.storage
             .set('presets', JSON.parse(JSON.stringify(customPresets)))
             .catch(() => {});
-          if (ui.activePresetId) ctx.storage.set('activePreset', ui.activePresetId).catch(() => {});
+          // 删掉当前那套时要把它写成空串。以前只在有值时才写，于是一删就留下一串
+          // 指向"已经不存在"的 id；下次打开面板这个 id 谁也匹配不上，面板就退化成
+          // "什么都没选中"（抬头「偏离预设 N 项」、按钮「存为新预设」）
+          ctx.storage.set('activePreset', ui.activePresetId || '').catch(() => {});
         } catch (error) {}
       };
 
@@ -981,6 +1009,16 @@ export function activate(ctx) {
         const builtin = BUILTIN_PRESETS.find(item => item.id === ui.activePresetId);
         if (builtin && builtin.data) return builtin.data;
         return DEFAULTS;
+      };
+      // 抬头那行要把"跟谁比"写出来：只写「偏离预设 1 项」的话，
+      // 用户根本不知道这个"预设"是他自己的那套还是代码里的内置套，
+      // 一旦选中 id 悬空（见上面 loadActive/loadPresets 的对账），就会显得莫名其妙
+      const baseName = () => {
+        const mine = activeCustomPreset();
+        if (mine) return mine.name;
+        const builtin = BUILTIN_PRESETS.find(item => item.id === ui.activePresetId);
+        if (builtin) return builtin.name;
+        return '默认值';
       };
       // 某个键在预设里的值（预设里没有这个键就退回默认值）
       const baseVal = key => {
@@ -1627,6 +1665,7 @@ export function activate(ctx) {
           return;
         }
         let added = 0;
+        let firstId = '';
         list.forEach(item => {
           if (!item || typeof item !== 'object') return;
           const src = item.data && typeof item.data === 'object' ? item.data : null;
@@ -1643,13 +1682,19 @@ export function activate(ctx) {
             while (customPresets.some(p => p.name === name + ' ' + n)) n += 1;
             name = name + ' ' + n;
           }
-          customPresets.push({ id: 'p' + Date.now() + '_' + added, name, data });
+          const id = 'p' + Date.now() + '_' + added;
+          customPresets.push({ id, name, data });
+          if (!firstId) firstId = id;
           added += 1;
         });
         if (!added) {
           io.msg = '里面没有可用的预设';
           return;
         }
+        // 导入完直接把这套设成当前预设：以前不设，落库的 activePreset 还是旧值
+        // （甚至指向已经删掉的那套），面板就认为"什么都没选中"——
+        // 抬头写「偏离预设 N 项」、保存按钮写「存为新预设」，等于白导一遍
+        ui.activePresetId = firstId;
         persistPresets();
         io.mode = '';
         io.text = '';
@@ -2003,7 +2048,7 @@ export function activate(ctx) {
               h('div', { class: 'ls-sub' }, group.title === '预设'
                 ? '内置 ' + BUILTIN_PRESETS.length + ' 套 · 自建 ' + customPresets.length + ' 套'
                 : group.keys.length + ' 项'
-                  + (dirty.length ? ' · 偏离预设 ' + dirty.length + ' 项' : ' · 与预设一致')),
+                  + (dirty.length ? ' · 偏离「' + baseName() + '」' + dirty.length + ' 项' : ' · 与「' + baseName() + '」一致')),
             ]),
             h('div', { class: 'ls-spacer' }),
             // 改坏了想退回去：把偏离预设的项一次性还原成预设里的值（不是默认值）
