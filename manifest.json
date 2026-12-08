@@ -1,8 +1,8 @@
 {
   "id": "lyric-stage",
-  "name": "副屏词幕",
-  "version": "1.17.0",
-  "description": "把歌词和实时频谱做成一块可放副屏的浮层：渐变/逐字高亮、3D 与扇形歌词、三层频谱（波形/柱形/圆环）、圆形专辑封面、边缘光与背景光晕、可拖动进度条与播放控制。",
+  "name": "桌面词幕",
+  "version": "1.18.0",
+  "description": "可拖到副屏的独立歌词窗，不占主界面、不替换播放页。高度自定义：排版、字效、3D 角度、频谱形态、背景光逐项可调，四套预设一键换风格 —— 想要什么感觉，自己搭。",
   "author": "Wy12aa",
   "icon": "icon.svg",
   "main": "index.js",
@@ -17,7 +17,7 @@
       {
         "id": "stage",
         "type": "floating",
-        "title": "副屏词幕",
+        "title": "桌面词幕",
         "main": "window.js",
         "defaultWidth": 900,
         "defaultHeight": 320,

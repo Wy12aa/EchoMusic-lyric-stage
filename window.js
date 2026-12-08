@@ -1,4 +1,4 @@
-// 副屏词幕 —— 浮窗入口
+// 桌面词幕 —— 浮窗入口
 // 排版：词幕式（无封面，歌词占满）+ 山脉曲线压在进度条上
 //
 // 数据来源（已在验证插件里确认）：
@@ -60,11 +60,19 @@ const CFG_DEFAULTS = {
   glowTail: 1500,
   glowKeep: false,
   glowAuto: true,
+  // 老键保留：只在 interludeStyle 缺省（老配置）时用来反推，新配置一律写 interludeStyle
   interludeShow: true,
   interludeGap: 6,
   // 间奏省略号：点的直径（按当前行字号的百分比）和它独占那条空档的高度（按行高的百分比）
   interludeSize: 24,
   interludeHold: 50,
+  // 间奏时整块词幕收成一条线：len = 占歌词可用宽度 %，thick = 静止线粗 px，amp = 跟低频起伏的幅度 px
+  interludeLine: true,
+  // 间奏表现方式：dots 三个点 / line 一条呼吸线 / off 不画（也不留那条空档）
+  interludeStyle: 'line',
+  interludeLineLen: 62,
+  interludeLineThick: 2,
+  interludeLineAmp: 6,
   scrollEase: 'out',
   // 自定义曲线：两个控制点，按百分比存（100 = 1.00）。y > 100 就是过冲回弹
   easeX1: 22,
@@ -1063,7 +1071,25 @@ export function activateWindow(ctx) {
       };
 
       let interludeInfo = null;
+      // 间奏的起止时刻单独存一份：渲染那一段要拿它算"走到第几个点了"，
+      // 只靠 interludeInfo 的话，配置改成关闭时它不刷新，会拿上一帧的旧值画进度
+      let interludeFrom = NaN;
+      let interludeEnd = NaN;
       let lastInterludeProbe = 0;
+      // 收线的"让位"系数：滚轮一介入就朝 0 走（当帧开始散开），松手静置后又朝 1 走回去。
+      // 存在这里而不是渲染函数里，是因为渲染每帧都会重跑，局部变量存不住这个缓动
+      let interHold = 1;
+      // 间奏的表现方式：'dots' 三个点 / 'line' 一条呼吸线 / 'off' 什么都不画。
+      // 早先是两个独立开关，两个都开着时线会把点顶掉 —— 于是面板上会出现
+      // "两个勾都打着、只有一个生效"，用户没法表达"我要三个点"。
+      // 现在合成一个三选一；老配置没有 interludeStyle，就从那两个布尔反推
+      const interStyle = () => {
+        const v = String(cfg.value.interludeStyle || '');
+        if (v === 'dots' || v === 'line' || v === 'off') return v;
+        if (cfg.value.interludeShow === false && cfg.value.interludeLine === false) return 'off';
+        if (cfg.value.interludeLine === false) return 'dots';
+        return 'line';
+      };
       // 帧率自检：数一下浮窗真正画了多少帧。
       // 余晖那层光的 opacity 过渡是被歌词区的 mask 压在一个绘制层里的，
       // 能画多快，淡出就有多少级台阶 —— 所以这个数直接决定它顺不顺。
@@ -1682,6 +1708,14 @@ export function activateWindow(ctx) {
           const saved = await ctx.storage.get('settings');
           if (!saved || typeof saved !== 'object') return;
           const next = { ...CFG_DEFAULTS, ...saved };
+          // 老配置迁移：以前间奏是两个布尔（interludeShow / interludeLine），
+          // 两个都开着时线会把点顶掉。现在合成一个三选一，这里把老状态折过去 ——
+          // 不折的话，默认值 'line' 会盖掉用户"只想要三个点"的选择
+          if (!saved.interludeStyle) {
+            next.interludeStyle = (saved.interludeShow === false && saved.interludeLine === false)
+              ? 'off'
+              : (saved.interludeLine === false ? 'dots' : 'line');
+          }
           // 有未保存的拖动结果时保留本地坐标，其余设置照常同步
           if (ctrlDragging) {
             next.ctrlX = cfg.value.ctrlX;
@@ -2613,11 +2647,14 @@ export function activateWindow(ctx) {
         // 让人知道"不是卡住了，是在等"。只在间奏中段显示，下一句快进来的
         // 0.9 秒里收掉，免得和入场动画抢镜头。
         const interlude = (() => {
-          if (cfg.value.interludeShow === false) return null;
+          // 两个开关都关掉才彻底不算间奏；只关三点、开着呼吸线时，线还是要出来的
+          if (interStyle() === 'off') {
+            interludeFrom = NaN; interludeEnd = NaN; return null;
+          }
           const nxt = ls[idx + 1];
-          if (!nxt || !nxt.text) return null;
+          if (!nxt || !nxt.text) { interludeFrom = NaN; interludeEnd = NaN; return null; }
           const nxtStart = lineTime(nxt);
-          if (!isFinite(nxtStart) || nxtStart <= 0) return null;
+          if (!isFinite(nxtStart) || nxtStart <= 0) { interludeFrom = NaN; interludeEnd = NaN; return null; }
           // 注意：不能拿 line.endTime 当"唱完的时刻"。这份数据里 lineEnd() 本身就是
           // 用「下一句的开始」充当上一句的结束，endTime 要么不存在、要么等于下一句的开头，
           // 用它算间隔永远是 0，间奏省略号永远不会出现（第一版就是这么挂的）。
@@ -2625,8 +2662,12 @@ export function activateWindow(ctx) {
           const gap = nxtStart - from;
           interludeInfo = { gap: Math.round(gap), from: Math.round(from), next: Math.round(nxtStart), ms: Math.round(ms) };
           const need = Math.max(3, Math.min(30, Number(cfg.value.interludeGap) || 6)) * 1000;
-          if (gap < need) return null;
-          if (ms < from + 300 || ms > nxtStart - 900) return null;
+          if (gap < need) { interludeFrom = NaN; interludeEnd = NaN; return null; }
+          if (ms < from + 300 || ms > nxtStart - 900) { interludeFrom = NaN; interludeEnd = NaN; return null; }
+          // 三个点收掉的那一刻就是"该亮完了"的终点：把进度铺在
+          // [唱完, 下一句进来前 900ms] 这一段上，最后一个点点亮正好接上入场
+          interludeFrom = from + 300;
+          interludeEnd = nxtStart - 900;
           return idx + 1;
         })();
         // 点的直径按「当前行字号」的百分比给，换字号/换窗口不用重调；
@@ -2810,6 +2851,11 @@ export function activateWindow(ctx) {
         // 唯独「避让预排」是按竖直位置从下往上推的，得先按位置排一次序（见下面 ordered）。
         const dirK = String(cfg.value.lyricDir || 'up') === 'down' ? -1 : 1;
         const rows = [];
+        // 间奏那一行要不要画：三个点、呼吸线两个开关都关掉时，空档行也不该出现 ——
+        // 它是为这两样东西腾地方的，什么都不画还留着它，等于凭空在两句之间留一条空洞
+        const gapVisible = interStyle() !== 'off';
+        // 间奏那一层单独存：它不跟 rows 一起进 3D 变换链（原因见它自己的注释）
+        let gapEl = null;
         const span = fixed ? Math.max(perSide, slotCount) : perSide;
         const from = Math.max(0, center - span);
         const to = Math.min(ls.length - 1, center + span);
@@ -2915,7 +2961,8 @@ export function activateWindow(ctx) {
           // 而是把它当成一个「影子行」插进排版序列：它有真的 up/down，
           // 避让推排会把下一句往外推开，两行之间凭空多出一条空档，
           // 三个点落在空档正中 —— 和被压住的那条带子彻底分开了。
-          if (interlude != null && interlude >= from && interlude <= to) {
+          // 两点都关掉时这一行不必出现（见 gapVisible）
+          if (interlude != null && gapVisible && interlude >= from && interlude <= to) {
             const dotPx = Math.max(2, Math.round(baseFs * interludeSizeK));
             const lane = Math.max(dotPx + 4, Math.round(rowH * interludeHoldK));
             const half = (lane / 2 + 2) / unit;
@@ -2967,6 +3014,33 @@ export function activateWindow(ctx) {
           }
           ordered.forEach((it, k) => posMap.set(it.i, pos[k]));
         }
+
+        // —— 间奏收线：整块词幕朝空档那一点收拢 ——
+        // 长间奏里一屏空行太"空"，但直接清空又像卡住了。让所有行朝空档那一点
+        // 松过去、同时淡掉，看到的就是"整块词幕被收成一条线"，而那条线还在呼吸。
+        // 收得比散得快：进去 380ms 收干净，出来留 700ms，正好接上下一句的入场。
+        // 滚轮接管：收线是"安静地等"，但用户想翻歌词时它就是障碍 ——
+        // 之前不看滚轮状态，一滚 center 换成别的行，那些行还是 0 透明，等于"滚了也看不见"。
+        // 这里每帧朝目标靠近，滚轮一停就自己收回去，不会硬切
+        interHold += ((scrollOffset.value === 0 ? 1 : 0) - interHold) * 0.18;
+        const collapseK = (() => {
+          if (interlude == null || interStyle() !== 'line') return 0;
+          if (!posMap.has(GAP_KEY)) return 0;
+          const inK = Math.max(0, Math.min(1, (ms - interludeFrom) / 380));
+          const outK = Math.max(0, Math.min(1, (interludeEnd - ms) / 700));
+          const k = Math.min(inK, outK);
+          return k * k * (3 - 2 * k) * Math.max(0, Math.min(1, interHold));
+        })();
+        // 进度：整段间奏均分，0 = 刚唱完，1 = 下一句要进来
+        const interSpan = interludeEnd - interludeFrom;
+        const interProg = interlude != null && interSpan > 0
+          ? Math.max(0, Math.min(1, (ms - interludeFrom) / interSpan))
+          : 0;
+        const interReady = interProg > 0.9 ? (interProg - 0.9) / 0.1 : 0;
+        // 空档那一点换算成"离窗口中线多少 px"：固定行槽是百分比定位，连续模式本来就是 px 偏移
+        const gapPx = posMap.has(GAP_KEY)
+          ? (fixed ? ((posMap.get(GAP_KEY) / slotCount) - 0.5) * boxH : posMap.get(GAP_KEY))
+          : 0;
 
         for (let i = from; i <= to; i++) {
           const d = (i - center) * dirK;
@@ -3244,6 +3318,15 @@ export function activateWindow(ctx) {
             return parts.length ? parts.join(' ') : 'none';
           })();
 
+          // 收线位移：沿屏幕竖直方向朝空档那一点靠，越靠越淡。
+          // 放在 transform 最前面 —— 它是屏幕坐标里的平移，不该被这行自己的旋转带着转
+          const rowPx = fixed
+            ? ((((posMap.has(i) ? posMap.get(i) : slotIndex + 0.5) / slotCount) - 0.5) * boxH)
+            : (posMap.has(i) ? posMap.get(i) : d * rowH);
+          // 只走 55%：全走完意味着所有行同时落到同一个点上，过渡中段会糊成一团黑块。
+          // 剩下的距离交给淡出 —— 眼睛看到的是「往中间塌、同时化掉」，不是「叠在一起」
+          const collapsePx = collapseK > 0 ? (gapPx - rowPx) * collapseK * 0.55 : 0;
+
           rows.push(h('div', {
             key: 'r' + i,
             // 数据属性给事件处理器反查行号用（见上面 rowHoverIn 的注释）
@@ -3280,7 +3363,8 @@ export function activateWindow(ctx) {
                 scrollOffset.value !== 0),
               border: 'none',
               outline: 'none',
-              transform: (fixed
+              transform: (Math.abs(collapsePx) > 0.3 ? 'translateY(' + collapsePx.toFixed(1) + 'px) ' : '') +
+                (fixed
                 ? (anchorShift > 0.5
                   ? 'translateY(calc(-50% + ' + anchorShift.toFixed(1) + 'px))'
                   : 'translateY(-50%)')
@@ -3309,8 +3393,9 @@ export function activateWindow(ctx) {
               // 差的这 60px 就是左对齐时上下行压字的原因。
               transformOrigin: fanOrigin,
               // 光照走 filter:brightness（见上面那段），这里只保留行自己的透明度，
-              // 混着乘会把"变暗"变成"变透明"，两种效果会互相抵消
-              opacity: String(opacity),
+              // 混着乘会把"变暗"变成"变透明"，两种效果会互相抵消。
+              // 间奏收线时再乘一个三次方淡出：前段几乎不掉、后段断崖，字是「化掉」而不是「变灰」
+              opacity: String((opacity * Math.pow(1 - collapseK, 3)).toFixed(3)),
               // 鼠标进入窗口或悬停该行时清晰；离开后恢复景深模糊（和投影合成一条 filter 链）
               filter: filters.length ? filters.join(' ') : 'none',
               textAlign: alignMode,
@@ -3457,17 +3542,45 @@ export function activateWindow(ctx) {
           ]));
         }
 
-        // —— 间奏省略号：独立一行 ——
+        // —— 间奏：三个点 / 一条呼吸线（二选一，不是叠加） ——
         // 挂在下一句里面必定和它的译文抢同一条带子（译文就是挂在行盒外面的），
         // 所以挪出来当兄弟节点：位置取排版算出的「影子行」位置，
-        // 下一句已经被避让推排推开，这条空档里除了三个点什么都没有。
-        if (interlude != null && posMap.has(GAP_KEY) && posMap.has(interlude)) {
+        // 下一句已经被避让推排推开，这条空档里除了它什么都没有。
+        //
+        // 但它**不进 rows**，落进 gapEl 单独挂到变换链外（见下面 return 那里）：
+        // rows 会被「自动摆动 → 相机 → 透视」一路搬，线跟着一起转，
+        // 就是"调一下 xyz 线就歪"。线是"安静地等"，它不该参与 3D ——
+        // 这里只让它吃图层偏移（左让封面栏、X/Y 整块偏移）这类刚性平移，
+        // 转动、摆动、透视一律不跟，所以它稳在窗口正中的水平线上。
+        if (interlude != null && gapVisible && posMap.has(GAP_KEY) && posMap.has(interlude)) {
           const gy = posMap.get(GAP_KEY);
+          // 两个开关都开着时以线为准：线自己就是进度，再压三颗珠子
+          // 看着像线上的污渍（line_variants.png 里 D 那一格）。
+          // 用户的原话是"要么三个点、要么一条线"，所以这里做互斥而不是叠加
+          const lineOn = interStyle() === 'line';
+          const dotsOn = interStyle() === 'dots';
           const dot = Math.max(2, Math.round(baseFs * interludeSizeK));
-          // 用真实时间做相位，暂停时点也会继续呼吸，不会僵住
-          const ph = (Date.now() % 1500) / 1500;
-          rows.push(h('div', {
+          // —— 呼吸线 ——
+          // 线长按歌词可用宽度算；粗在"静态线粗"上再叠一点低频，整条随低频上下浮。
+          // 起伏幅度拉到 0 就是一条平直的刻度线，进度改由亮度表达（见下面 fill）。
+          // 低频取的是侧边光条那套包络（beamEnergy/beamPunch），不另起一份 ——
+          // 两处各测一遍会出现"线在跳、侧光没动"的不一致
+          const lineLen = Math.max(20, Math.min(90, Number(cfg.value.interludeLineLen) || 62));
+          const lineThick = Math.max(1, Math.min(6, Number(cfg.value.interludeLineThick) || 2));
+          const lineAmp = Math.max(0, Math.min(16, Number(cfg.value.interludeLineAmp) || 0));
+          const lowE = Math.max(0, Math.min(1, beamEnergy.value * 0.62 + beamPunch.value * 0.38));
+          const lineBob = lineAmp * (0.3 * Math.sin((Date.now() % 2600) / 2600 * Math.PI * 2) + 0.9 * lowE);
+          const lineH = lineThick + lineAmp * 0.45 * lowE;
+          // 进度：整段间奏均分，0 = 刚唱完，1 = 下一句要进来（外层已算好，直接用）
+          const prog = interProg;
+          // 收尾时整体提一点亮：最后 10% 是"马上进来"的信号
+          const ready = interReady;
+          // 呼吸只作为底色，幅度压到很小 —— 它负责"活着"，不负责"计数"
+          const ph = (Date.now() % 1800) / 1800;
+          gapEl = h('div', {
             key: 'gapRow',
+            // 给调试/测试用的把手：这一层不在 3D 链里，量它的位置就能验"线歪没歪"
+            'data-gap': 'interlude',
             'aria-hidden': 'true',
             style: {
               position: 'absolute',
@@ -3476,22 +3589,78 @@ export function activateWindow(ctx) {
               top: fixed ? (((gy / slotCount) * 100).toFixed(3) + '%') : '50%',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: alignMode === 'left' ? 'flex-start' : 'center',
+              justifyContent: alignMode === 'left' && !lineOn ? 'flex-start' : 'center',
               // 和文字行一样留出对齐用的内边距：行是 left:6px + padding 0 6px，
-              // 这里跟上同样的 6px，左对齐时三个点才和字头对齐
-              ...(alignMode === 'left' ? { paddingLeft: '6px' } : {}),
+              // 这里跟上同样的 6px，左对齐时三个点才和字头对齐。
+              // 开了收线之后一律居中：线是居中的，点在左、线在中会看着像两件东西
+              ...(alignMode === 'left' && !lineOn ? { paddingLeft: '6px' } : {}),
               // 位置和文字行走同一套：固定槽位是 top 百分比，连续模式是 translateY
               transform: fixed
                 ? 'translateY(-50%)'
                 : 'translateY(calc(-50% + ' + gy.toFixed(1) + 'px))',
               // 和行同一套过渡：空档是「撑开」而不是「跳出来」，
-              // 下一句滑开的那 440ms 里三个点正好淡进来
+              // 下一句滑开的那 440ms 里进度正好淡进来
               transition: rowTransition(0, 0, scrollOffset.value !== 0),
               animation: 'gapRowIn .42s ease both',
               pointerEvents: 'none',
             },
-          }, [0, 1, 2].map(k => {
-            const w = 0.5 + 0.5 * Math.sin((ph - k * 0.17) * Math.PI * 2);
+          }, [
+            lineOn ? h('div', {
+              key: 'gapLine',
+              'aria-hidden': 'true',
+              style: {
+                position: 'absolute',
+                left: '50%',
+                top: '50%',
+                // 线长跟着收拢一起长出来：从 40% 拉到全长，像是被「收」出来的一条边
+                width: (lineLen * (0.4 + 0.6 * collapseK)).toFixed(1) + '%',
+                height: Math.max(1, lineH).toFixed(1) + 'px',
+                transform: 'translate(-50%, calc(-50% + ' + lineBob.toFixed(1) + 'px))',
+                borderRadius: '999px',
+                // 收线走到 10% 才开始显形：一开始那几帧还是「整块词幕」的样子，
+                // 一条线提前亮起来会先跟译文撞在一起
+                opacity: (0.95 * Math.max(0, collapseK - 0.1)).toFixed(3),
+                pointerEvents: 'none',
+              },
+            }, [
+              // 底轨：整条线的"还剩多远"。压得很暗，只在有低频时抬一点
+              h('div', {
+                key: 'track',
+                style: {
+                  position: 'absolute', left: '0', right: '0', top: '0', bottom: '0',
+                  borderRadius: '999px',
+                  background: withAlpha(inkSoft(), (0.16 + 0.07 * lowE).toFixed(3)),
+                  // 幅度为 0 的平直线不给光晕，否则一条直线看着"发毛"
+                  boxShadow: lineAmp > 0
+                    ? '0 0 ' + Math.round(3 + 12 * lowE) + 'px ' + withAlpha(inkSoft(), (0.08 + 0.22 * lowE).toFixed(3))
+                    : 'none',
+                },
+              }),
+              // 走过的一段：从头到尾越走越亮，末端就是"现在唱到这"。
+              // 这样进度不用再拿三个点去数 —— 亮的长度本身就是进度，
+              // 最后 10% 再叠一层提亮，等于"下一页马上进来"
+              h('div', {
+                key: 'fill',
+                style: {
+                  position: 'absolute', left: '0', top: '0', bottom: '0',
+                  width: (Math.max(0, Math.min(1, prog)) * 100).toFixed(2) + '%',
+                  borderRadius: '999px',
+                  background: 'linear-gradient(90deg, ' +
+                    withAlpha(ink(), '0.28') + ', ' +
+                    withAlpha(ink(), (0.70 + 0.25 * ready).toFixed(2)) + ')',
+                  boxShadow: '0 0 ' + Math.round(4 + 10 * lowE + 8 * ready) + 'px ' +
+                    withAlpha(inkSoft(), (0.3 + 0.25 * lowE).toFixed(2)),
+                },
+              }),
+            ]) : null,
+            dotsOn ? [0, 1, 2].map(k => {
+            // 第 k 个点在 pos 走过 k 之后开始亮，一个格子的宽度做软边，
+            // 免得点是"啪"地跳亮；唱到第三个点时前两个保持全亮
+            const pos = prog * 3;
+            const t = Math.max(0, Math.min(1, pos - k));
+            const lit = t * t * (3 - 2 * t);
+            const breathe = 0.5 + 0.5 * Math.sin((ph - k * 0.17) * Math.PI * 2);
+            const op = (0.15 + 0.7 * lit) * (0.9 + 0.1 * breathe) + 0.1 * ready;
             return h('span', {
               key: 'd' + k,
               style: {
@@ -3501,12 +3670,17 @@ export function activateWindow(ctx) {
                 marginRight: k < 2 ? Math.max(4, Math.round(dot * 0.85)) + 'px' : '0',
                 borderRadius: '50%',
                 background: inkSoft(),
-                // 亮封面上「灰点」会被吃掉，给一层同色微光把它托起来
-                boxShadow: '0 0 ' + Math.round(dot * 1.6) + 'px ' + withAlpha(inkSoft(), '0.45'),
-                opacity: (0.22 + 0.63 * w).toFixed(3),
+                // 亮封面上「灰点」会被吃掉，给一层同色微光把它托起来；
+                // 微光跟着点亮程度走，没亮的点不该发光
+                boxShadow: '0 0 ' + Math.round(dot * (1.2 + 0.8 * lit)) + 'px ' +
+                  withAlpha(inkSoft(), (0.15 + 0.4 * lit).toFixed(2)),
+                // 亮的点略微探出去一点，像被点着的那一格
+                transform: 'scale(' + (1 + 0.18 * lit).toFixed(3) + ')',
+                opacity: Math.min(1, op).toFixed(3),
               },
             });
-          })));
+            }) : null,
+          ]);
         }
 
         // 幅度上限从 ±12° 放到 ±30°：12° 在 900 宽的窗里几乎看不出「转」，
@@ -3658,6 +3832,11 @@ export function activateWindow(ctx) {
                 },
               }, [camBody])
               : camBody,
+            // 间奏那一层放在这些之外：它是这一层的直接子级，只吃到
+            // 「左让封面栏 + X/Y 整块偏移」这两条平移，再往里的脉冲、相机、
+            // 自动摆动、透视都不经过它 —— 所以调 3D 的任何一项，线都不会跟着歪。
+            // 它仍然是裁剪框（外框 overflow:hidden + 上下渐隐）的子级，边缘照样会淡掉
+            gapEl,
           ]),
         ]);
       };
@@ -3797,9 +3976,11 @@ export function activateWindow(ctx) {
       };
 
       // 圆环频谱：绕着主界面那个圆排一圈柱子，柱长 = 该角度上的频段能量。
-      // 左右两半互为镜像：低频在正上方、往两边一路涨到正下方，
-      // 两半在上下两端接的是同一段频率，所以拼缝看不出来（单圈从头绕到尾的话，
-      // 最高频会和最低频在正上方硬碰一下，那里会有一道明显的断口）。
+      // 一圈走完 0 → 1：低频从正下方起笔顺时针推进，正上方是最高频，
+      // 回到正下方跟起点接上 —— 每个频段只占一段弧，整圈是连续的一张频谱。
+      // 头尾在正下方碰面，那里最长（低频）和最短（高频）直接贴着，用几根柱子
+      // 把两端往中间折一下，硬接会留下一道断口；接缝也特意放在正下方，
+      // 那儿有圆的落地投影挡着，是整圈最不显眼的位置。
       const ringSpectrumBlock = () => {
         const c = cfg.value;
         if (String(c.spectrumStyle) !== 'ring') return null;
@@ -3819,11 +4000,9 @@ export function activateWindow(ctx) {
         const r0 = dia / 2 + 1;
         const S = Math.round(dia + (maxLen + 8) * 2);
         const cx = S / 2;
-        // 根数由周长定；取偶数才好左右镜像
+        // 根数由周长定
         let count = Math.round((Math.PI * 2 * (r0 + maxLen / 2)) / (barW + gapPx));
         count = Math.max(24, Math.min(360, count));
-        if (count % 2) count -= 1;
-        const halfN = count / 2;
         const srcN = Math.max(1, bars.value.length);
         const sample = u => {
           if (srcN <= 1) return bars.value[0] || 0;
@@ -3847,16 +4026,24 @@ export function activateWindow(ctx) {
           ? mixColor(specLow, specMid, t * 2)
           : mixColor(specMid, specHigh, (t - 0.5) * 2));
         const segN = rainbow ? 12 : 1;
+        // 接缝的折中高度：两端各取一半，过渡段由它回到真实值。
+        // 两端直接硬接的话，最长的一根和最短的一根贴在一起，那道口子很扎眼
+        const seamV = (sample(0) + sample(1)) / 2;
+        const blendN = Math.max(2, Math.round(count * 0.045));
         // 一条 path 装下整圈：stroke 会沿每个 M…L 子路径各画一根，
         // 比 count 个 <line> 少一个数量级的节点（底部柱形逐柱建节点时就是这样把帧拖垮的）
         const segs = new Array(segN).fill('');
         for (let i = 0; i < count; i += 1) {
-          const right = i < halfN;
-          const k = right ? i : count - i;
-          const u = (k + 0.5) / halfN;                    // 0 = 低频，1 = 高频
-          const v = Math.max(0, Math.min(1, sample(u)));
+          const u = (i + 0.5) / count;                    // 0 = 低频，1 = 高频
+          let v = sample(u);
+          const d = Math.min(i, count - 1 - i) + 0.5;     // 离接缝几根
+          if (d < blendN) {
+            const t = d / blendN;
+            v = seamV + (v - seamV) * (t * t * (3 - 2 * t));
+          }
+          v = Math.max(0, Math.min(1, v));
           const len = Math.max(1.5, v * maxLen);
-          const ang = -Math.PI / 2 + (right ? 1 : -1) * u * Math.PI;
+          const ang = Math.PI / 2 + u * Math.PI * 2;      // 正下方起笔，顺时针
           const cos = Math.cos(ang);
           const sin = Math.sin(ang);
           const r2 = r0 + len;

@@ -6,7 +6,8 @@ const PANEL_CSS = `
 .ls-panel input[type="range"] {
   -webkit-appearance: none !important;
   appearance: none !important;
-  width: 150px !important;
+  width: 100% !important;
+  min-width: 120px !important;
   height: 4px !important;
   border: none !important;
   border-radius: 999px !important;
@@ -208,11 +209,20 @@ const DEFAULTS = {
   glowTail: 1500,
   glowKeep: false,
   glowAuto: true,
+  // 间奏三种表现：dots 三个点 / line 收成一条呼吸线 / off 什么都不画。
+  // 另两个旧键（interludeShow / interludeLine）还留着：只在老配置没写
+  // interludeStyle 时用来反推，面板上不再暴露
+  interludeStyle: 'line',
   interludeShow: true,
   interludeGap: 6,
   // 间奏省略号：点的直径（占当前行字号 %）与独占空档的高度（占行高 %）
   interludeSize: 24,
   interludeHold: 50,
+  // 间奏时整块词幕收成一条线：len = 占歌词可用宽度 %，thick = 线粗 px，amp = 跟低频起伏的幅度 px
+  interludeLine: true,
+  interludeLineLen: 62,
+  interludeLineThick: 2,
+  interludeLineAmp: 6,
   scrollEase: 'out',
   // 自定义曲线：两个控制点，按百分比存（100 = 1.00）。y > 100 就是过冲回弹
   easeX1: 22,
@@ -577,6 +587,9 @@ export function activate(ctx) {
       const io = reactive({ mode: '', text: '', msg: '' });
       const search = ref('');
       const collapsed = reactive({});
+      // 首次打开只留「预设」展开：十几组全摊开是一屏望不到底的长条，
+      // 这才是"乱"的另一半来源（前一半是控件列对不齐）。后面再点开就按用户手动状态走
+      let collapsedInit = false;
       // 浮窗把运行异常/逐字检测结果写进 storage，设置面板这边轮询读
       const health = reactive({ tick: null, chars: null, inter: null, frame: null });
       let healthTimer = 0;
@@ -654,6 +667,14 @@ export function activate(ctx) {
             // 已经删掉的选项回落到默认值：老配置里存着 'steps' 的话，
             // 面板上会一个都不高亮、动效又悄悄变回缓出，不如直接改掉。
             if (String(draft.scrollEase) === 'steps') draft.scrollEase = 'out';
+            // 间奏：老配置是两个布尔（三点 / 呼吸线），现在合成一个三选一。
+            // 不折一下的话，DEFAULTS 里的 'line' 会盖掉"我只要三个点"的老状态，
+            // 而且用户一进来点保存就把这个错状态写回去了
+            if (saved && !saved.interludeStyle) {
+              draft.interludeStyle = (saved.interludeShow === false && saved.interludeLine === false)
+                ? 'off'
+                : (saved.interludeLine === false ? 'dots' : 'line');
+            }
             ui.savedJson = draftJson();
           })
           .catch(() => {});
@@ -765,18 +786,70 @@ export function activate(ctx) {
         }, 300);
       };
 
-      const label = text => h('div', { style: { fontSize: '13px' } }, text);
-      const sub = text => h('div', { style: { fontSize: '11px', opacity: '.5', marginTop: '3px' } }, text);
+      const label = text => h('div', { style: { fontSize: '13px', lineHeight: '1.35' } }, text);
+      // 说明文字压小、压淡、行高收紧：之前每条 11px/1.5 的说明连成一片，
+      // 十几行小字在 420px 的弹窗里像一整块灰雾，把真正的控件淹掉了。
+      // 再给一个两行上限：有些说明能折到四行（「空档高度」那种），
+      // 一行就顶掉两个控件的高度。超出的收进 title，鼠标停上去还能看全
+      const sub = text => h('div', {
+        title: typeof text === 'string' ? text : '',
+        style: {
+          fontSize: '11px',
+          lineHeight: '1.45',
+          opacity: '.42',
+          marginTop: '2px',
+          display: '-webkit-box',
+          WebkitLineClamp: '2',
+          WebkitBoxOrient: 'vertical',
+          overflow: 'hidden',
+          overflowWrap: 'anywhere',
+        },
+      }, text);
 
-      const slider = (key, min, max, step, fmt) =>
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } }, [
+      // 单项恢复默认：只有当前值和 DEFAULTS 不一样时才出现，免得每行都挂个按钮。
+      // 调乱了又能单项回退，是这套面板最缺的一样东西（之前只能整组/整份重置）
+      const resetDot = keys => {
+        const list = (keys || []).filter(Boolean);
+        if (!list.length) return null;
+        const dirty = list.some(key => draft[key] !== DEFAULTS[key]);
+        if (!dirty) return null;
+        return h('button', {
+          type: 'button',
+          title: '恢复默认',
+          onClick: () => {
+            list.forEach(key => { draft[key] = DEFAULTS[key]; });
+            queueSave();
+          },
+          style: {
+            flex: '0 0 auto',
+            width: '18px',
+            height: '18px',
+            padding: '0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderRadius: '50%',
+            border: '1px solid rgba(128,128,128,.32)',
+            background: 'transparent',
+            color: 'inherit',
+            font: 'inherit',
+            fontSize: '11px',
+            lineHeight: '1',
+            opacity: '.55',
+            cursor: 'pointer',
+          },
+        }, '↺');
+      };
+
+      const slider = (key, min, max, step, fmt) => {
+        const node = h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', width: '100%', minWidth: '0' } }, [
           h('input', {
             type: 'range',
             min,
             max,
             step,
             value: draft[key],
-            style: { width: '150px', accentColor: ACCENT },
+            style: { flex: '1 1 auto', accentColor: ACCENT },
             onInput: event => {
               draft[key] = Number(event.target.value);
               queueSave();
@@ -786,40 +859,62 @@ export function activate(ctx) {
             'span',
             {
               style: {
-                minWidth: '48px',
+                flex: '0 0 auto',
+                minWidth: '52px',
                 textAlign: 'right',
                 fontSize: '12px',
                 opacity: '.65',
                 fontVariantNumeric: 'tabular-nums',
+                // 「50% 行高」这种带单位的数值以前会折成两行，把行高撑歪
+                whiteSpace: 'nowrap',
               },
             },
             fmt(draft[key]),
           ),
         ]);
+        node.__lsKeys = [key];
+        return node;
+      };
 
       const tag = (node, text) => {
         if (node) node.__lsText = String(text || '').toLowerCase();
         return node;
       };
 
-      const toggle = (key, text, hint) =>
-        tag(h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', cursor: 'pointer' } }, [
+      const toggle = (key, text, hint) => {
+        const node = h('label', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start', cursor: 'pointer' } }, [
           h('input', {
             type: 'checkbox',
             checked: draft[key],
-            style: { marginTop: '3px', accentColor: ACCENT },
+            style: { marginTop: '3px', accentColor: ACCENT, flex: '0 0 auto' },
             onChange: event => {
               draft[key] = event.target.checked;
               queueSave();
             },
           }),
-          h('div', null, [label(text), hint ? sub(hint) : null]),
-        ]), text + ' ' + (hint || ''));
+          h('div', { style: { minWidth: '0' } }, [label(text), hint ? sub(hint) : null]),
+        ]);
+        // 键要挂在节点上：分组标题的「本组恢复默认」靠它汇总本组有哪些键
+        node.__lsText = (text + ' ' + (hint || '')).toLowerCase();
+        node.__lsKeys = [key];
+        return node;
+      };
 
-      const segment = (key, options) =>
-        h(
+      const segment = (key, options) => {
+        const node = h(
           'div',
-          { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          {
+            // 选项排成等宽网格而不是自由换行：8 个选项的「滚动缓动」以前会挤成
+            // 3 行、每行长度都不一样，看着像撒了一地。
+            // 用 auto-fill 而不是 auto-fit：auto-fit 会把空轨道折掉，
+            // 末行只有 3 个时它们会被拉到整宽 —— 5 个一行、3 个一行，两行宽度还是不一样
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(72px, 1fr))',
+              gap: '6px',
+              width: '100%',
+            },
+          },
           options.map(option =>
             h(
               'button',
@@ -830,11 +925,14 @@ export function activate(ctx) {
                   queueSave();
                 },
                 style: {
-                  padding: '4px 14px',
-                  borderRadius: '999px',
+                  padding: '4px 8px',
+                  borderRadius: '8px',
                   cursor: 'pointer',
                   font: 'inherit',
                   fontSize: '12px',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
                   border: '1px solid ' + (draft[key] === option.value ? ACCENT : 'rgba(128,128,128,.35)'),
                   background: draft[key] === option.value ? ACCENT : 'transparent',
                   color: draft[key] === option.value ? '#fff' : 'inherit',
@@ -844,6 +942,11 @@ export function activate(ctx) {
             ),
           ),
         );
+        node.__lsKeys = [key];
+        // 选项组要占满一行：和滑块挤在同一列 216px 里会被压成两三行
+        node.__lsBlock = true;
+        return node;
+      };
 
       // 曲线预览：横轴 = 时间，纵轴 = 进度。那条 y=1 的虚线就是"到位"，
       // 曲线冲到它上面去就是回弹，掉到它下面就是还没到 —— 不管手里是贝塞尔还是弹簧，
@@ -910,13 +1013,41 @@ export function activate(ctx) {
         };
       })();
 
-      const field = (text, control, hint) =>
-        tag(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, [
-          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' } }, [
-            h('div', null, [label(text), hint ? sub(hint) : null]),
+      // 一行两项：标签在左、控件在右，**控件列的宽度固定**。
+      // 以前控件是紧跟在标签后面的，标签长短不同 → 每个滑块的起点都在跳，
+      // 十几行下来右边那条滑块列像锯齿，这是"看着乱"最主要的一条。
+      // 选项组（segment）这类宽控件改成上下两行、占满整宽。
+      const CONTROL_COL = '208px';
+      const field = (text, control, hint) => {
+        const keys = (control && control.__lsKeys) || [];
+        const block = !!(control && control.__lsBlock);
+        const labelRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '0' } }, [
+          label(text),
+          resetDot(keys),
+        ]);
+        // 说明压在整行下面，而不是挤在标签那一列里：
+        // 标签列只有 160px 宽（控件列固定 208px），一句「唱到下一句、整排往上走的时间」
+        // 就会在末尾掉出一个「间」字。整行宽有 370px，同样一句只占一行，也不会再断字
+        const node = block
+          ? h('div', { style: { display: 'grid', rowGap: '6px' } }, [
+            h('div', { style: { minWidth: '0' } }, [labelRow, hint ? sub(hint) : null]),
             control,
-          ]),
-        ]), text + ' ' + (hint || ''));
+          ])
+          : h('div', { style: { display: 'grid', rowGap: '2px' } }, [
+            h('div', {
+              style: {
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) ' + CONTROL_COL,
+                alignItems: 'center',
+                columnGap: '12px',
+              },
+            }, [labelRow, control]),
+            hint ? sub(hint) : null,
+          ]);
+        node.__lsText = (text + ' ' + (hint || '')).toLowerCase();
+        node.__lsKeys = keys;
+        return node;
+      };
 
       // 从属项：左侧一条细线 + 缩进，让人一眼看出它属于上面那个开关
       const indent = node => {
@@ -929,6 +1060,7 @@ export function activate(ctx) {
           },
         }, [node]);
         if (node.__lsText) wrap.__lsText = node.__lsText;
+        if (node.__lsKeys) wrap.__lsKeys = node.__lsKeys;
         return wrap;
       };
       const subField = (text, control, hint) => indent(field(text, control, hint));
@@ -1358,14 +1490,17 @@ export function activate(ctx) {
             : h('div', { style: { opacity: '.45' } }, '逐字检测：等待播放'),
         ]), '运行状态 异常 自检 逐字 时间轴');
 
-      const groupHeaderNode = (text, open, onToggle) =>
-        h('div', {
+      const groupHeaderNode = (text, open, onToggle, keys) => {
+        const list = keys || [];
+        const dirty = list.some(key => draft[key] !== DEFAULTS[key]);
+        return h('div', {
           onClick: onToggle,
+          'data-ls-group': text,
           style: {
             display: 'flex',
             alignItems: 'center',
             gap: '8px',
-            margin: '4px 0 -2px',
+            margin: '10px 0 -2px',
             cursor: 'pointer',
             userSelect: 'none',
           },
@@ -1376,9 +1511,36 @@ export function activate(ctx) {
               fontWeight: '600',
               letterSpacing: '.08em',
               color: 'rgba(150,150,170,.95)',
+              whiteSpace: 'nowrap',
             },
           }, text),
           h('div', { style: { flex: '1', height: '1px', background: 'rgba(128,128,128,.18)' } }),
+          // 本组改过才出现：一键把这组推回默认，不用一项一项点
+          dirty
+            ? h('button', {
+              type: 'button',
+              title: '本组恢复默认',
+              onClick: event => {
+                event.stopPropagation();
+                list.forEach(key => { draft[key] = DEFAULTS[key]; });
+                queueSave();
+              },
+              style: {
+                padding: '0 7px',
+                height: '17px',
+                borderRadius: '999px',
+                border: '1px solid rgba(128,128,128,.32)',
+                background: 'transparent',
+                color: 'inherit',
+                font: 'inherit',
+                fontSize: '10px',
+                lineHeight: '15px',
+                opacity: '.6',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              },
+            }, '重置')
+            : null,
           h('span', {
             style: {
               fontSize: '10px',
@@ -1389,8 +1551,9 @@ export function activate(ctx) {
             },
           }, '▶'),
         ]);
+      };
 
-      const searchBar = () =>
+      const searchBar = titles =>
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, [
           h('input', {
             type: 'text',
@@ -1432,9 +1595,7 @@ export function activate(ctx) {
                 const anyOpen = Object.keys(collapsed).some(key => collapsed[key] !== true);
                 Object.keys(collapsed).forEach(key => { collapsed[key] = anyOpen; });
                 if (!Object.keys(collapsed).length) {
-                  ['预设', '窗口', '歌词', '频谱', '侧边', '播放控制条', '其他'].forEach(key => {
-                    collapsed[key] = true;
-                  });
+                  titles.forEach(key => { collapsed[key] = true; });
                 }
               },
               style: {
@@ -1452,6 +1613,20 @@ export function activate(ctx) {
         ]);
 
       // 把扁平的 items 拆成「分组 → 条目」，顺便做折叠与搜索
+      // 分组的键要递归收集：有些项是包了一层的块（弹簧、缓动曲线、图层顺序），
+      // 只看顶层节点会漏掉里面那几项，组重置就只重置一半
+      const collectKeys = (node, out) => {
+        if (!node || typeof node !== 'object') return out;
+        if (Array.isArray(node)) {
+          node.forEach(child => collectKeys(child, out));
+          return out;
+        }
+        if (node.__lsKeys) node.__lsKeys.forEach(key => out.push(key));
+        const kids = node.children;
+        if (Array.isArray(kids)) collectKeys(kids, out);
+        return out;
+      };
+
       const renderGroups = nodes => {
         const q = String(search.value || '').trim().toLowerCase();
         const groups = [];
@@ -1476,21 +1651,65 @@ export function activate(ctx) {
             if (!list.length) return;
           }
           const open = q ? true : collapsed[key] !== true;
+          const keys = collectKeys(group.items, []);
           if (group.title) {
             out.push(groupHeaderNode(group.title, open, () => {
               // 注意：之前写成 !(collapsed[key] !== true)，展开态 undefined → 结果恒为 false，
               // 等于永远只写"展开"，所以点了没反应。这里直接显式判断。
               collapsed[key] = collapsed[key] === true ? false : true;
-            }));
+            }, keys));
           }
-          if (open) out.push(h('div', { style: { display: 'grid', gap: '12px' } }, list));
+          if (open) out.push(h('div', { style: { display: 'grid', gap: '10px' } }, list));
         });
         if (!out.length) out.push(sub('没有匹配的设置项，换个关键词试试'));
         return out;
       };
 
-      const colorPicker = key =>
-        h('input', {
+      // 分组目录：十几组折叠起来之后，光看标题找东西太累。
+      // 点一下 = 只展开这一组，并滚到它的位置
+      const groupJump = titles => {
+        if (!titles.length) return null;
+        return h('div', {
+          style: {
+            display: 'flex',
+            gap: '6px',
+            overflowX: 'auto',
+            paddingBottom: '2px',
+            scrollbarWidth: 'none',
+            // 右边淡出：13 个分组在 420px 里放不下，硬切一个半截的胶囊
+            // 看起来像画坏了。渐变一蒙，就知道"还能往右滑"
+            maskImage: 'linear-gradient(to right, #000 88%, transparent 100%)',
+            WebkitMaskImage: 'linear-gradient(to right, #000 88%, transparent 100%)',
+          },
+        }, titles.map(title =>
+          h('button', {
+            type: 'button',
+            onClick: () => {
+              if (search.value) search.value = '';
+              titles.forEach(item => { collapsed[item] = item !== title; });
+              setTimeout(() => {
+                const el = document.querySelector('[data-ls-group="' + title + '"]');
+                if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+              }, 40);
+            },
+            style: {
+              flex: '0 0 auto',
+              padding: '3px 10px',
+              borderRadius: '999px',
+              border: '1px solid rgba(128,128,128,.28)',
+              background: 'transparent',
+              color: 'inherit',
+              font: 'inherit',
+              fontSize: '11px',
+              opacity: '.7',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            },
+          }, title)));
+      };
+
+      const colorPicker = key => {
+        const node = h('input', {
           type: 'color',
           value: draft[key],
           style: {
@@ -1507,6 +1726,9 @@ export function activate(ctx) {
             queueSave();
           },
         });
+        node.__lsKeys = [key];
+        return node;
+      };
 
       return () => {
         const style = String(draft.spectrumStyle || 'wave');
@@ -1540,6 +1762,12 @@ export function activate(ctx) {
           (draft.bgGlow || draft.sideBars) && draft.grain !== false
             ? subField('颗粒强度', slider('grainAmount', 0, 100, 5, v => v + '%'))
             : null,
+          toggle('bootFade', '启动淡入', '插件加载时窗口从透明放大浮现'),
+          field('背景不透明度', slider('bgOpacity', 0, 100, 2, v => v + '%'), '100% 完全不透；0 = 只剩字'),
+          toggle('metaShow', '显示标题', '左上角常驻歌名 · 歌手，右侧播放状态；关掉后歌词可以用满整个高度'),
+          draft.metaShow === false ? null : subField('标题字号', slider('metaSize', 8, 22, 1, v => v + 'px'), '歌名与底部时间的字号'),
+
+          groupTitle('封面'),
           toggle('cornerCover', '角标封面', '左上角显示一张常驻专辑封面'),
           draft.cornerCover ? subField('角标尺寸', slider('cornerCoverSize', 28, 96, 2, v => v + 'px')) : null,
           toggle('coverStage', '主界面专辑图', '开启时主界面显示一张专辑图'),
@@ -1555,27 +1783,109 @@ export function activate(ctx) {
           draft.coverStage && draft.coverStageSpin !== false
             ? subField('转一圈', slider('coverStageSpinMs', 6000, 60000, 1000, v => (v / 1000).toFixed(0) + ' s'))
             : null,
-          toggle('bootFade', '启动淡入', '插件加载时窗口从透明放大浮现'),
-          field('背景不透明度', slider('bgOpacity', 0, 100, 2, v => v + '%'), '100% 完全不透，适合纯色底；0 = 完全透明只剩字'),
           toggle('bgCover', '背景显示专辑封面', '自动模糊并压暗，保证歌词可读'),
           draft.bgCover ? subField('封面模糊', slider('bgCoverBlur', 0, 40, 2, v => v + 'px')) : null,
           draft.bgCover ? subField('封面暗度', slider('bgCoverDim', 0, 90, 2, v => v + '%'), '越高文字越清楚') : null,
-          toggle('metaShow', '显示标题', '左上角常驻歌名 · 歌手，右侧播放状态；关掉后歌词可以用满整个高度'),
-          draft.metaShow === false ? null : subField('标题字号', slider('metaSize', 8, 22, 1, v => v + 'px'), '歌名与底部时间的字号'),
 
-          groupTitle('歌词'),
+          // 排版单独成组：这一组回答「字摆在哪、多大、怎么走」，
+          // 和「唱什么、翻不翻译」拆开之后，找东西时不用在同一份长列表里来回扫
+          groupTitle('排版'),
+          field('对齐', segment('lyricAlign', [
+            { label: '居中', value: 'center' },
+            { label: '左对齐', value: 'left' },
+          ])),
+          field('行距', slider('lineGap', 85, 135, 5, v => (v / 100).toFixed(2) + '×'), '相对字号的行间距，字体不同可以微调'),
+          field('歌词字号', slider('fontSizeRatio', 12, 24, 1, v => '1/' + v), '数值越大字越小，按窗口宽度换算'),
+          field('布局', segment('layoutMode', [
+            { label: '连续', value: 'continuous' },
+            { label: '固定行槽', value: 'fixed' },
+          ]), '连续=随播放滚动；固定=播放行钉在槽位上，视线更稳'),
+          field('方向', segment('lyricDir', [
+            { label: '下往上', value: 'up' },
+            { label: '上往下', value: 'down' },
+          ]), '下一句从哪边来：下往上 = 新的一句从下面推上来（常见）；上往下 = 从上面落下来。3D / 扇形 / 逐行位移会跟着一起镜像'),
+          draft.layoutMode === 'fixed' ? subField('行槽数', slider('fixedRows', 3, 9, 2, v => v + ' 行')) : null,
+          draft.layoutMode === 'fixed'
+            ? subField('播放行位置', slider('fixedRowPos', 1, 9, 1, v => '第 ' + v + ' 行'), '超出槽位范围会按边界处理')
+            : null,
+          field('字体', segment('fontFamily', [
+            { label: '默认', value: 'system' },
+            { label: '黑体', value: 'yahei' },
+            { label: '宋体', value: 'song' },
+            { label: '楷体', value: 'kai' },
+            { label: '圆体', value: 'round' },
+          ]), '字体不同、同一行的字宽差很多，换完可以回来微调行距'),
+
+          groupTitle('内容'),
           toggle('idleCover', '暂停时显示封面', '暂停超过设定时间后，歌词淡出、中央显示专辑封面'),
           draft.idleCover ? subField('等待时间', slider('idleDelay', 2, 60, 1, v => v + ' 秒')) : null,
-          toggle('interludeShow', '间奏省略号', '两句之间隔了很久时，在中间空出一行点三个点，提示"不是卡住，是在等"'),
-          draft.interludeShow !== false
-            ? subField('间隔阈值', slider('interludeGap', 3, 20, 1, v => '≥ ' + v + ' 秒'), '间隔超过这个时长才显示')
+          // 间奏的三种表现做成一档三选一，而不是两个独立开关：
+          // 线和点同时画出来就是"线上压了三颗珠子"，读起来像污渍；
+          // 拆成两个勾的话，面板上会出现"两个都勾着、只有一个生效"的状态，
+          // 用户还没法表达"我要三个点"（只能靠记住哪个优先级高）
+          field('间奏', segment('interludeStyle', [
+            { label: '三个点', value: 'dots' },
+            { label: '一条线', value: 'line' },
+            { label: '不显示', value: 'off' },
+          ]), '两句之间隔了很久时的等待表现：三个点是"还在数"，一条线是"整块词幕收拢起来安静地等"'),
+          draft.interludeStyle !== 'off'
+            ? subField('间隔阈值', slider('interludeGap', 3, 20, 1, v => '≥ ' + v + ' 秒'), '间隔超过这个时长才算间奏')
             : null,
-          draft.interludeShow !== false
+          draft.interludeStyle === 'dots'
             ? subField('点大小', slider('interludeSize', 8, 40, 2, v => v + '%'), '按当前行字号的百分比。太小会和背景混在一起，20–28 之间最稳')
             : null,
-          draft.interludeShow !== false
-            ? subField('空档高度', slider('interludeHold', 0, 120, 5, v => (v ? v + '% 行高' : '最窄')), '三个点独占的那一行有多高。它会把下一句往下推开，顺便躲开当前句的译文；0 就是最窄（只留点本身的高度）')
+          draft.interludeStyle !== 'off'
+            ? subField('空档高度', slider('interludeHold', 0, 120, 5, v => (v ? v + '% 行高' : '最窄')), '间奏空出来的那一行有多高：它把下一句往下推开，顺便躲开当前句的译文；0 = 最窄')
             : null,
+          draft.interludeStyle === 'line'
+            ? subField('线长', slider('interludeLineLen', 20, 90, 5, v => v + '%'), '间奏线的长度，占歌词可用宽度的比例')
+            : null,
+          draft.interludeStyle === 'line'
+            ? subField('线粗', slider('interludeLineThick', 1, 6, 1, v => v + 'px'), '静止时的粗细；有低频时会在它上面再加起伏')
+            : null,
+          draft.interludeStyle === 'line'
+            ? subField('起伏幅度', slider('interludeLineAmp', 0, 16, 1, v => (v ? v + 'px' : '平直')), '低频越强线越厚、并且上下浮。0 = 一条平直的线，只靠亮段走进度')
+            : null,
+          field('翻译', segment('transMode', [
+            { label: '不显示', value: 'off' },
+            { label: '仅当前行', value: 'cur' },
+            { label: '全部', value: 'all' },
+          ])),
+          draft.transMode !== 'off'
+            ? subField('翻译字号', slider('transScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
+            : null,
+          draft.transMode !== 'off'
+            ? subField('翻译透明度', slider('transOpacity', 10, 100, 5, v => v + '%'))
+            : null,
+          draft.transMode !== 'off' || draft.romaMode !== 'off'
+            ? subField('副行留白', slider('subGap', 0, 80, 2, v => (v ? v + '%' : '无')), '带翻译/罗马音的行下方额外留出的空隙（按字号百分比）。觉得译文贴着下一句太近就调大')
+            : null,
+          field('罗马音', segment('romaMode', [
+            { label: '不显示', value: 'off' },
+            { label: '仅当前行', value: 'cur' },
+            { label: '全部', value: 'all' },
+          ])),
+          draft.romaMode !== 'off'
+            ? subField('罗马音字号', slider('romaScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
+            : null,
+          draft.romaMode !== 'off'
+            ? subField('罗马音透明度', slider('romaOpacity', 10, 100, 5, v => v + '%'))
+            : null,
+          field('逐字模式', segment('charMode', [
+            { label: '自动', value: 'auto' },
+            { label: '始终', value: 'always' },
+            { label: '关闭', value: 'never' },
+          ]), '自动=这首歌有逐字时间轴才逐字；始终=没有也按整句时长均分切开；关闭=整句一起推进'),
+          draft.charMode === 'never' ? null : subField('逐字样式', segment('charStyle', [
+            { label: '渐变', value: 'fill' },
+            { label: '描边', value: 'stroke' },
+            { label: '跳字', value: 'jump' },
+          ]), '当前唱到的字：渐变填充 / 描边扫过 / 上浮'),
+          draft.charMode !== 'never' && draft.charStyle === 'jump' ? subField('上浮幅度', slider('charJump', 1, 24, 1, v => v + 'px')) : null,
+
+          // 动效只放「让画面动起来」的开关：入场、呼吸、浮动、扇形、滚动曲线、错峰、换行脉冲。
+          // 这些项彼此耦合（弹簧参数只在滚动缓动=弹簧时出现），所以放在一起按依赖顺序排
+          groupTitle('动效'),
           toggle('lineEnter', '换行入场', '新的一句从下方浮起并聚焦，可关掉对比效果'),
           draft.lineEnter ? subField('入场幅度', slider('lineEnterAmt', 8, 60, 2, v => v + 'px')) : null,
           toggle('breath', '节拍呼吸', '当前行随低频轻微缩放，整屏更"活"'),
@@ -1597,24 +1907,6 @@ export function activate(ctx) {
             : null,
           draft.fanOn && !draft.d3On
             ? subField('3D 纵深', slider('fanTilt', 0, 100, 5, v => (v ? v + '%' : '关')), '把整块当成一根横躺的圆筒：越远的行微微向后倒，产生近大远小的立体感。和扇形叠加使用，0% 为关闭（开了「3D 歌词」后这个轴由那边接管）')
-            : null,
-          field('对齐', segment('lyricAlign', [
-            { label: '居中', value: 'center' },
-            { label: '左对齐', value: 'left' },
-          ])),
-          field('行距', slider('lineGap', 85, 135, 5, v => (v / 100).toFixed(2) + '×'), '相对字号的行间距，字体不同可以微调'),
-          field('歌词字号', slider('fontSizeRatio', 12, 24, 1, v => '1/' + v), '数值越大字越小，按窗口宽度换算'),
-          field('布局', segment('layoutMode', [
-            { label: '连续', value: 'continuous' },
-            { label: '固定行槽', value: 'fixed' },
-          ]), '连续=随播放滚动；固定=播放行钉在槽位上，视线更稳'),
-          field('方向', segment('lyricDir', [
-            { label: '下往上', value: 'up' },
-            { label: '上往下', value: 'down' },
-          ]), '下一句从哪边来：下往上 = 新的一句从下面推上来（常见）；上往下 = 从上面落下来。3D / 扇形 / 逐行位移会跟着一起镜像'),
-          draft.layoutMode === 'fixed' ? subField('行槽数', slider('fixedRows', 3, 9, 2, v => v + ' 行')) : null,
-          draft.layoutMode === 'fixed'
-            ? subField('播放行位置', slider('fixedRowPos', 1, 9, 1, v => '第 ' + v + ' 行'), '超出槽位范围会按边界处理')
             : null,
           field('滚动缓动', segment('scrollEase', [
             { label: '弹簧', value: 'spring' },
@@ -1657,9 +1949,6 @@ export function activate(ctx) {
               easeCurve(),
             ]))
             : null,
-          subField('前进时长', slider('scrollDurUp', 120, 1200, 20, v => v + ' ms'),
-            draft.lyricDir === 'down' ? '唱到下一句、整排往下走的时间' : '唱到下一句、整排往上走的时间'),
-          subField('回退时长', slider('scrollDurDown', 120, 1200, 20, v => v + ' ms'), '往回退（或滚轮往回拨）的时间，一般给长一点更稳'),
           // ④ 触发层：控制"什么时候开始走"。默认是"下一句开唱那一刻才开始滑"，
           // 所以边唱边滑；下面两个开关把发车点往前挪。
           toggle('scrollDepartLast', '唱完最后一个字才走', '发车点从"下一句开唱"提前到"这一句最后一个字收尾"：用逐字时间轴的最后时刻，没有逐字数据就按字数估。唱完就动，留白期间画面已经稳了'),
@@ -1690,49 +1979,9 @@ export function activate(ctx) {
               field('横向弧摆', slider('pulseSway', -80, 80, 5, v => (v ? v + ' px' : '关')), '换行时整排左右荡一下的距离。换行方向会自动决定往哪边荡，不用手动调正负'),
             ]))
             : null,
-          field('字体', segment('fontFamily', [
-            { label: '默认', value: 'system' },
-            { label: '黑体', value: 'yahei' },
-            { label: '宋体', value: 'song' },
-            { label: '楷体', value: 'kai' },
-            { label: '圆体', value: 'round' },
-          ])),
-          field('翻译', segment('transMode', [
-            { label: '不显示', value: 'off' },
-            { label: '仅当前行', value: 'cur' },
-            { label: '全部', value: 'all' },
-          ])),
-          draft.transMode !== 'off'
-            ? subField('翻译字号', slider('transScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
-            : null,
-          draft.transMode !== 'off'
-            ? subField('翻译透明度', slider('transOpacity', 10, 100, 5, v => v + '%'))
-            : null,
-          draft.transMode !== 'off' || draft.romaMode !== 'off'
-            ? subField('副行留白', slider('subGap', 0, 80, 2, v => (v ? v + '%' : '无')), '带翻译/罗马音的行下方额外留出的空隙（按字号百分比）。觉得译文贴着下一句太近就调大')
-            : null,
-          field('罗马音', segment('romaMode', [
-            { label: '不显示', value: 'off' },
-            { label: '仅当前行', value: 'cur' },
-            { label: '全部', value: 'all' },
-          ])),
-          draft.romaMode !== 'off'
-            ? subField('罗马音字号', slider('romaScale', 20, 80, 2, v => v + '%'), '相对原文行字号的比例')
-            : null,
-          draft.romaMode !== 'off'
-            ? subField('罗马音透明度', slider('romaOpacity', 10, 100, 5, v => v + '%'))
-            : null,
-          field('逐字模式', segment('charMode', [
-            { label: '自动', value: 'auto' },
-            { label: '始终', value: 'always' },
-            { label: '关闭', value: 'never' },
-          ]), '自动=这首歌有逐字时间轴才逐字；始终=没有也按整句时长均分切开；关闭=整句一起推进'),
-          draft.charMode === 'never' ? null : subField('逐字样式', segment('charStyle', [
-            { label: '渐变', value: 'fill' },
-            { label: '描边', value: 'stroke' },
-            { label: '跳字', value: 'jump' },
-          ]), '当前唱到的字：渐变填充 / 描边扫过 / 上浮'),
-          draft.charMode !== 'never' && draft.charStyle === 'jump' ? subField('上浮幅度', slider('charJump', 1, 24, 1, v => v + 'px')) : null,
+          // 文字样式单独成组：这一组只回答「字长什么样」——发光、描边、投影、景深、配色。
+          // 它和「唱什么」「摆在哪」是三件事，混在一起时最常被翻来翻去
+          groupTitle('文字样式'),
           field('当前行辉光', segment('lineGlow', [
             { label: '整句', value: 'line' },
             { label: '逐字', value: 'char' },
@@ -1915,7 +2164,7 @@ export function activate(ctx) {
           showSpectrum ? field('配色', segment('spectrumColorMode', [
             { label: '单色', value: 'solid' },
             { label: '按频率渐变', value: 'rainbow' },
-          ]), style === 'ring' ? '圆环按绕圈的角度取色，正上方偏低频、正下方偏高频' : '柱形按横向位置取色，波浪按各层频段取色') : null,
+          ]), style === 'ring' ? '圆环按绕圈的角度取色，正下方起笔偏低频、正上方偏高频' : '柱形按横向位置取色，波浪按各层频段取色') : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('低频颜色', colorPicker('specLowColor')) : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('中频颜色', colorPicker('specMidColor')) : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('高频颜色', colorPicker('specHighColor')) : null,
@@ -1997,16 +2246,24 @@ export function activate(ctx) {
           sub('修改后自动保存，浮窗 1~2 秒内生效。'),
         ];
 
+        const titles = items.filter(node => node && node.__lsTitle !== undefined).map(node => node.__lsTitle);
+
+        // 首次进面板：只展开「预设」，其余折叠。之后再进来沿用用户上一次的手动状态
+        if (!collapsedInit && titles.length) {
+          collapsedInit = true;
+          titles.forEach(title => { if (title !== '预设') collapsed[title] = true; });
+        }
+
         return h('div', {
           class: 'ls-panel',
           style: { display: 'grid', gap: '12px', padding: '4px 2px' },
-        }, [searchBar(), ...renderGroups(items)]);
+        }, [searchBar(titles), groupJump(titles), ...renderGroups(items)]);
       };
     },
   });
 
   try {
-    ctx.ui.settings.define({ title: '副屏词幕设置', component: SettingsPanel });
+    ctx.ui.settings.define({ title: '桌面词幕设置', component: SettingsPanel });
   } catch (error) {
     console.warn('[lyric-stage] 注册设置面板失败', error);
   }
