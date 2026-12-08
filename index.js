@@ -741,15 +741,19 @@ const GROUP_ICONS = {
 };
 
 const PANEL_STYLE_ID = 'ls-panel-style';
-// 样式只注入一次：设置弹窗会被反复开关，每次都塞一个 <style> 会越积越多
+// 样式只留一个 <style>：设置弹窗会被反复开关，每次都塞一个会越积越多。
+// 但内容要跟着代码走 —— 插件热重载时旧的那份还挂在 <head> 里，只判断"id 在不在"
+// 就直接 return 的话，新加的规则（比如 .ls-save）永远进不来，按钮就退化成一行白字
 const ensurePanelStyle = () => {
   try {
     if (typeof document === 'undefined') return;
-    if (document.getElementById(PANEL_STYLE_ID)) return;
-    const el = document.createElement('style');
-    el.id = PANEL_STYLE_ID;
-    el.textContent = PANEL_CSS;
-    document.head.appendChild(el);
+    let el = document.getElementById(PANEL_STYLE_ID);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = PANEL_STYLE_ID;
+      document.head.appendChild(el);
+    }
+    if (el.textContent !== PANEL_CSS) el.textContent = PANEL_CSS;
   } catch (error) {}
 };
 
@@ -763,7 +767,7 @@ export function activate(ctx) {
     setup() {
       const draft = reactive({ ...DEFAULTS });
       const customPresets = reactive([]);
-      const ui = reactive({ activePresetId: null, savedJson: '' });
+      const ui = reactive({ activePresetId: null });
       const io = reactive({ mode: '', text: '', msg: '' });
       const search = ref('');
       // 当前看的是哪一块：'home' 是便当总览，其余是分组名。
@@ -890,7 +894,6 @@ export function activate(ctx) {
                 ? 'off'
                 : (saved.interludeLine === false ? 'dots' : 'line');
             }
-            ui.savedJson = draftJson();
           })
           .catch(() => {});
       } catch (error) {}
@@ -920,7 +923,29 @@ export function activate(ctx) {
         });
         return JSON.stringify(obj);
       };
-      const isDirty = () => draftJson() !== ui.savedJson;
+      const isDirty = () => draftJson() !== baselineJson();
+
+      // 「有没有还没存进预设的改动」不能靠一个内存变量记 —— 设置弹窗一关一开，
+      // 变量就重置了，而 settings 是自动存的，于是每次重开都显示"和预设一致"，
+      // 用户就以为改动被悄悄存进预设了。改成拿当前外观跟「当前预设本该长什么样」
+      // 现算：选着自建预设就比它自己，选着内置预设就比内置那套，一个都没选就比默认值。
+      // 这样跨会话也成立，套用 / 保存之后自动变干净，不用各处去同步一个快照
+      const baselineJson = () => {
+        const src = (() => {
+          const mine = activeCustomPreset();
+          if (mine && mine.data && typeof mine.data === 'object') return mine.data;
+          const builtin = BUILTIN_PRESETS.find(item => item.id === ui.activePresetId);
+          if (builtin && builtin.data) return builtin.data;
+          return DEFAULTS;
+        })();
+        const obj = {};
+        Object.keys(DEFAULTS).forEach(key => {
+          if (PRESET_SKIP.indexOf(key) >= 0) return;
+          const v = src[key] === undefined ? DEFAULTS[key] : src[key];
+          obj[key] = v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
+        });
+        return JSON.stringify(obj);
+      };
 
       const draftData = () => {
         const data = {};
@@ -969,7 +994,6 @@ export function activate(ctx) {
           customPresets.push(preset);
           ui.activePresetId = preset.id;
           persistPresets();
-          ui.savedJson = draftJson();
         }
         cancelNaming();
       };
@@ -980,7 +1004,6 @@ export function activate(ctx) {
         if (existing) {
           existing.data = draftData();
           persistPresets();
-          ui.savedJson = draftJson();
           return;
         }
         beginNew();
@@ -1026,8 +1049,7 @@ export function activate(ctx) {
         });
         ui.activePresetId = preset.id;
         persistPresets();
-        // 套完就等于「跟当前预设一致」，脏标记和格子的红点要一起灭掉
-        ui.savedJson = draftJson();
+        // 脏标记不用管：它现在是「跟当前预设现算」，activePresetId 一换就自然变干净
         queueSave();
       };
 
@@ -1810,7 +1832,9 @@ export function activate(ctx) {
             h('div', { class: 'ls-head-txt' }, [
               h('div', { class: 'ls-title' }, '词幕设置'),
               h('div', { class: 'ls-sub' }, changed
-                ? '已改 ' + changed + ' 项 · 自动保存'
+                // 不写「自动保存」：设置是即时生效的，但那是「存进插件」，
+                // 不等于「存进预设」。这两件事混在一起，用户会以为关掉面板就等于存盘了
+                ? '已改 ' + changed + ' 项 · ' + (isDirty() ? '还没存进预设' : '与预设一致')
                 : groups.length + ' 组 · 点一下进去调'),
             ]),
             h('div', { class: 'ls-spacer' }),
@@ -2411,7 +2435,7 @@ export function activate(ctx) {
           toggle('progress', '显示进度条与时间'),
           toggle('clickThrough', '鼠标穿透', '开启后窗口不再接收鼠标，无法拖动；要关掉请回到这里。'),
           healthBlock(),
-          sub('修改后自动保存，浮窗 1~2 秒内生效。'),
+          sub('改动即时生效（浮窗 1~2 秒内跟着变），但只改了"现在这套"；要留成一套可复用的，回「预设」页保存。'),
         ];
 
         const groups = splitGroups(items);
