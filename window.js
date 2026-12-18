@@ -4,45 +4,373 @@
 // 数据来源（已在验证插件里确认）：
 //   ctx.nowPlaying  → playback{currentTime,updatedAt,playbackRate,duration,isPlaying}
 //                     lyric{lines[{time,text,translated,...}], timeOffset, currentIndex}
-//   ctx.audio.spectrum → frame.bins 是 0~1 的浮点数组（实测 64 个）
+//   ctx.audio.spectrum → frame.bins 是 0~1 的浮点数组，长度 = 我们请求的 binCount
 
-const BIN_REQUEST = 128; // 频点越多，单个频点分到的能量越小，dB 下限必须跟着调，先固定在 128
+// 向宿主请求的频点数 —— 屏幕能拿到的独立读数上限。柱数超过它，
+// 多出来的柱子只是把同一个读数画两遍。
+//
+// 视频里的规则（BV14q4y1W7yk · 03:41「点数是根据屏幕的分辨率来的，基本等于
+// 屏幕横向分辨率的两倍」/ 06:10「屏幕一般 128 点横向，所以只做 256 点 FFT」）。
+//
+// 1920px 上我们是 274 根柱（柱宽 5 + 间距 2），512 就是「屏宽 × 2」。
+//
+// 1920px / 274 柱的几何实测（纯数学，不依赖数据）：
+//    128 bin → 62.6% 的相邻柱落在同一个 bin 上（高度必然相同）
+//    256 bin → 34.4%   （高频段每根柱只推进 0.675 bin，仍有一道道平台）
+//    512 bin →  0.4%   （彻底消掉，"像波浪"的另一半根因就在这里）
+//
+// ---- 512 是查过宿主源码确认的，不是猜的 ----
+// app.asar / dist-electron/main/index.js 里：
+//     MJ = (e, t, n) => 把 e 夹到 [t, n]
+//     s  = MJ(e.binCount, 8, 512)        // ← binCount 的硬上限就是 512
+// 也就是说 512 恰好是这个宿主**允许传**的最大值，再大没有意义。
+// 同一个函数里 fftSize 是**写死的 2048**（`fftSize: 2048` 直接进返回值），
+// 我们传的 fftSize 根本不参与，所以"要不要涨 fftSize"在宿主这里不是选项。
+// 多订阅者时合成规则：binCount 取 max、fps 取 max、smoothing 取 min。
+//
+// ---- ★但「允许传 512」不等于「拿到 512」（1.25.36 查宿主日志订正）----
+// 上面那个 512 只是主进程侧的参数校验区间。真实链路是：
+//     configureSpectrum({ bands: binCount, ... }) → native addon
+// 而 native/echo-audio-player.node 会把分段数压到 256，实测三种请求：
+//     请求 128 → 实收 128      请求 512 → 实收 256
+// 所以**原生侧的天花板是 256**，我们手上一直是 256 个真读数。
+// 宿主日志里的原文（logs/echo-music-*.log）：
+//     [AudioSpectrum] subscription added { options: { binCount: 512, ... } }
+//     [AudioSpectrum] broadcasting player spectrum frames { bins: 256, ... }
+//     [AudioPlayerNative] spectrum signal detected: ... bins=256
+// 结论：仍然请求 512（万一以后原生侧放开就白赚），但**一切画法按 256 设计**。
+// 上面那段几何表里「512 bin → 0.4% 同高」是理论值，实际落在 256 那一行（34.4%）。
+//
+// 数据是真的 256 段，不是 JS 插值出来的：
+// configureSpectrum 一路传到 native/echo-audio-player.node（Rust + rustfft），
+// 那边接的参数就叫 `SpectrumOptions { bands, fps, ... }`，bands 是分析器自己的
+// 分段数。宿主主进程按 max(16, round(1000/fps)) = 17ms 轮询快照推给订阅方。
+//
+// 代价在低频：低频段占 8% 屏宽却拿着 1/3 的 bin（axisPos 非线性），
+// 256 bin 时那一带 86 个 bin 只有 22 根柱去画，会跳过大部分 ——
+// 但跳过只是丢细节、不会造成同高平台，而且宿主本来就把 20~200Hz 削平在 0.93。
+//
+// 为什么不让 fftSize 更大（即使宿主允许）：2048 点 @48k 是 43ms 窗、23.4Hz 分辨率。
+// 到 4096 窗长就 85ms，一记 15ms 的底鼓起音会被摊掉大半 —— 那是拿"看得见鼓点"
+// 换"低频更细"，不划算（视频 05:36 讲的就是这个坑）。
+//
+// 宿主万一不认，订阅处有 [512, 256, 128] 三级降级兜着。代码全程按实际长度自适应。
+const BIN_REQUEST = 512;
+
+// 逐点归一化用的状态：每根柱子（或每个波浪控制点）各自维护近期最高/最低，
+// 这样密集段落里才有起伏 —— 全层共用一个基准的话，所有点同步涨落，曲线永远是平移。
+const makeTracker = n => ({
+  hi: new Array(n).fill(0),
+  lo: new Array(n).fill(0),
+  hold: new Array(n).fill(0),
+  init: new Array(n).fill(false),
+});
 
 // 三层按频率从低到高排列，element 顺序 = 数据顺序；
 // 绘制时反序（高频先画垫底，低频最后画压在最前）。
 //   低频：最实、最低  —— 鼓点一踩就跳，压在最前面
 //   中频：半透明      —— 人声
 //   高频：最虚、最高  —— 铺成一层淡淡的光晕
-//   lo/hi   取频谱的哪一段（0~1，映射到 64 个 bin）
-//   n       控制点数（越少坡越宽）
-//   smooth  空间平滑遍数
-//   gamma   小信号提亮（<1 让弱频段也看得见）
+//   lo/hi   取频谱的哪一段（0~1，宿主 bin 的对数轴位置）
+//   n       控制点数（= 该层的真读数个数，一个点对一个 bin）
 //   fall    峰值回落速度（越大落得越快）
+//   平滑不再写在这里：它是一项全局设置（cfg.waveSmooth，单位是 bin），
+//   因为「要多滑」是耳朵和眼睛的偏好，不是每一层各自的气质。
+//
+// lo/hi 从「轴比例」改成「真实频率」了。原来是 0~0.22 / 0.14~0.62 / 0.5~1.0，
+// 看起来像「低频/中频/高频」，换算回频率却是 20~91Hz / 53~1449Hz / 632~20000Hz——
+// 低频层几乎只取了 20~90Hz（能量最猛也最快的一段），中频层从 53Hz 就开始了，
+// 两层在 90Hz 以下完全重叠，谁在动根本分不出来。
+//
+// 现在的边界取自 audioMotion 的 getEnergy()（被大量项目验证过的划分）：
+//   20–250 / 250–500 / 500–2000 / 2000–4000 / 4000–16000 Hz
+// 二层合并成我们要的三层：20–250 / 250–2000 / 2000–16000。
+// 换算成 128 bin 的对数轴位置（log(hz/20)/log(1000)）：
+//   250Hz → 0.366    2000Hz → 0.667    16000Hz → 0.968
+//
+// ---- 点数 n：一次被真实数据推翻的改动（2026-12-10，1.25.36 订正）----
+//
+// 之前我从 app.asar 里查到 `MJ(e.binCount, 8, 512)` 就断言「上限 512、能拿 512 个
+// bin」，据此把点数提到 96/128/160。**这一步推早了。** 宿主日志里是这么写的：
+//
+//     [AudioSpectrum] subscription added { options: { binCount: 512, ... } }
+//     [AudioSpectrum] broadcasting player spectrum frames { bins: 256, ... }
+//     [AudioPlayerNative] spectrum signal detected: ... bins=256
+//
+// 请求 512，实收 **256**。那个 `512` 只是主进程侧的参数校验区间，真正的分段数在
+// native/echo-audio-player.node 里被压到 256（128 请求时给 128，512 请求时给 256，
+// 所以 256 就是原生侧的天花板）。**我们手上一直是 256 个真读数，不是 512。**
+//
+// 256 bin 下每层的真读数（span = 255）：
+//   低 0→0.366   = 94 个     中 0.366→0.667 = 78 个     高 0.667→0.968 = 78 个
+// 所以 128/160 是 1.64× / 2.05× 的假插值 —— 正是「凭空造细节」那个毛病。
+// 现在的 n 直接取真读数：94 / 78 / 78，一个点对一个 bin，不多也不少。
+//
+// ---- 但「点数刚好 1:1」并不等于好看 ----
+// 1:1 只保证「一个点一个真读数」，不保证曲线平滑。中/高频段本身的 bin 值就在
+// 相邻之间上下跳（谐波之间的谷、齿音、镲片的碎屑），1:1 画出来是一排 15px 宽的
+// 小坑。1.25.35 那一版就是这个观感：把 bin 从 128 提到 256、点数跟着翻倍，
+// 细节确实变多了，但多出来的全是「坑」，反而比原来毛糙。
+//
+// 所以平滑必须做在**滤波**上，不是做在「少画几个点」上：
+// 先在该层的原生 bin 分辨率上过一遍三角核低通（半径 cfg.waveSmooth 个 bin），
+// 再重采样到 n 点。顺序反过来（先采后滤）就白滤了 —— 128 个点上的 3-tap
+// 只相当于 1/128 屏宽，压不掉 1/78 宽的坑。
+// 频段数据分段：只负责「哪段频率、几个点、怎么取数」。
+// 波浪三层分布里用户选的「低/中/高」就是这个数组的下标。
 const LAYERS = [
-  // 1 低频：底鼓、贝斯
-  { n: 24, lo: 0.0, hi: 0.22, smooth: 1, gamma: 1.0, fall: 0.05, base: 0.09, amp: 0.9, opacity: '.13', blur: '9px' },
-  // 2 中频：人声、主旋律
-  { n: 34, lo: 0.14, hi: 0.62, smooth: 1, gamma: 0.95, fall: 0.055, base: 0.05, amp: 0.8, opacity: '.26', blur: '0' },
-  // 3 高频：镲片、齿音、细节
-  { n: 46, lo: 0.5, hi: 1.0, smooth: 0, gamma: 0.8, fall: 0.08, base: 0.02, amp: 0.66, opacity: '1', blur: '0' },
+  // 0 低频：底鼓、贝斯（20–250Hz）
+  { n: 94, lo: 0.000, hi: 0.366, gamma: 1.0 },
+  // 1 中频：人声、主旋律（250–2000Hz）
+  { n: 78, lo: 0.366, hi: 0.667, gamma: 0.95 },
+  // 2 高频：镲片、齿音、细节（2000–16000Hz）
+  { n: 78, lo: 0.667, hi: 0.968, gamma: 0.8 },
 ];
 
-const SPECTRUM_OPTIONS = {
-  fps: 30,
-  binCount: BIN_REQUEST,
+// 画出来的三层：下标 = 槽位（0 最底层 / 1 中间层，2 层时即最上层 / 2 最上层）。
+// 只管这一层「长什么样」：纵向的 base/amp 与默认的不透明/模糊。
+// waveSlot 以前只换三条 path 的 z 序，幅度和实虚仍跟着频段走，三层又同色，
+// 结果把底层低频换成中频时（默认上层高频 100% 不透明压在最前）画面几乎不变。
+// 现在拆开：槽位决定这一层的 base/amp 和不透明/模糊（滑条也按槽位存），
+// 频段只决定这一层画哪条曲线（waves.value[band]），彩虹色也仍跟着频段。
+const LAYER_STYLE = [
+  { base: 0.09, amp: 0.9, opacity: '.13', blur: '9px' },
+  { base: 0.05, amp: 0.8, opacity: '.26', blur: '0' },
+  { base: 0.02, amp: 0.66, opacity: '1', blur: '0' },
+];
+
+
+// 横轴映射。宿主给的 128 个 bin 按对数频率排（20Hz→0、20kHz→1），照搬会把
+// 20~200Hz 铺满左边 23% —— 那一段被宿主削平在 0.93，画出来就是一整片齐平的墙。
+// 这里分两段：200Hz 以下单独线性压到 BASS_W，200Hz 以上仍按 q^0.75 压一点。
+// 用固定宽度而不是一个指数，是为了「低频占多宽」变成一个能直接调的数：
+// 指数改一点点，低频宽度就跟着飘，之前来回调不动就是这个原因。
+const BASS_W = 0.08;
+
+// 柱形显示区右端收到 16kHz。
+//
+// 宿主 bin 是 20Hz~20kHz 对数分布（128 个），但 16k 以上在多数曲目里几乎是空的。
+// 三个成熟项目各自收敛到了「不画到 20k」：cava 的 higher_cutoff_freq 默认 10k、
+// lookas 的 fmax 默认 16k、audioMotion 的 treble 段也止于 16k。
+// 留满 20k 等于把最后 3.2% 的屏宽交给一片噪声。
+//
+// 收到 16k 之后：200Hz 以下屏位一个像素没动，每个倍频程展宽 6.8%，
+// 1kHz 从 30.6% 移到 32.2%，2kHz 从 44.5% 移到 47.0%，16k 落在 100%。
+const AXIS_HZ_TOP = 16000;
+// 显示区右端落在 bin 轴上的位置（20~20k 对数轴）
+const AXIS_TOP = Math.log(AXIS_HZ_TOP / 20) / Math.log(20000 / 20);
+// 200Hz 在「显示区」里的相对位置。除以 AXIS_TOP 是为了让 200Hz 的屏位保持在 8%：
+// BASS_V * AXIS_TOP 恒等于 log(10)/log(1000) = 1/3，所以低频段整段没动。
+const BASS_V = Math.log(200 / 20) / Math.log(AXIS_HZ_TOP / 20);
+const AXIS_SQUEEZE = 0.75;
+
+// 屏幕位置 u(0~1) → bin 轴位置(0~AXIS_TOP)
+//
+// 这一条是**共用**的：柱形、圆环、包络都读它。
+// 频率轴属于「基础映射」，不属于哪个样式的特色修正 —— 收 16k 对圆环同样成立
+// （圆周上 16~20k 只占十来度，留着也是画一片噪声）。
+//
+// 分界线在哪：**基础共用的**是频率轴、bin 数组、采样方式；
+// **必须各管各的**是各样式自己的数据修正 —— 柱形的包络/锐化/归一化/起音/峰值帽、
+// 圆环的每柱归一化（advanceRing）、波浪的 LAYERS 分段。
+// 那些是「调好的观感」，改一个不能牵动另一个。
+const axisPos = u => {
+  const t = Math.max(0, Math.min(1, u));
+  if (t <= BASS_W) return (BASS_V * t / BASS_W) * AXIS_TOP;
+  const q = (t - BASS_W) / (1 - BASS_W);
+  return (BASS_V + Math.pow(q, AXIS_SQUEEZE) * (1 - BASS_V)) * AXIS_TOP;
+};
+
+// axisPos 的反函数：bin 轴位置 → 屏幕位置。包络要按屏幕画，所以需要它。
+const uOfAxis = f => {
+  const t = Math.max(0, Math.min(1, f));
+  const g = Math.min(1, t / AXIS_TOP);
+  if (g <= BASS_V) return (BASS_W * g) / BASS_V;
+  const q = Math.pow((g - BASS_V) / (1 - BASS_V), 1 / AXIS_SQUEEZE);
+  return BASS_W + q * (1 - BASS_W);
+};
+
+// 频谱包络（拱形）：中频最高、两端压下去。
+//
+// 这里换过一版「以人声带为峰的钟形」，被否掉了 —— 那版是把两端压下去，
+// 中段并没有真的长出高低差，整排变成一座圆顶山，两端还矮得没内容。
+// 结论：**起伏要靠相对高度本身，不能靠包络去削**。所以回到这一版拱形，
+// 只做很轻的整形，把"整排立起来"的活交给量尺和锐化。
+//
+// 还试过直接换成 A 计权标准曲线（IEC 61672），被数据否掉了：
+// 那条曲线在 500Hz–4kHz 几乎是平的（±1dB），换上之后真实音轨上的
+// 中段极差从 83% 掉到 60%、最平 25% 从 44% 掉到 31%、左端从 0.45 掉到 0.21 ——
+// 正好把想要的起伏抹平，两端也塌了。
+// 但它证实了一件事：A 计权的峰值在 2.2kHz，而这条拱形的拱顶 0.46（屏幕位置）
+// 换算下来是 2.1kHz，位置本来就对得上。所以只保留结论「峰值放 2kHz 附近」，
+// 形状继续用拱形，不要照抄 A 计权。
+const ENV_PEAK = 0.46;   // 拱顶位置（屏幕 46% ≈ 2.1kHz）
+const ENV_LOW = 0.40;    // 最左端保留
+const ENV_HIGH = 0.72;   // 最右端保留
+const smoothStep = (a, b, x) => {
+  const t = Math.max(0, Math.min(1, (x - a) / Math.max(1e-4, b - a)));
+  return t * t * (3 - 2 * t);
+};
+const envAt = u => (u <= ENV_PEAK
+  ? ENV_LOW + (1 - ENV_LOW) * smoothStep(0, ENV_PEAK, u)
+  : 1 - (1 - ENV_HIGH) * smoothStep(ENV_PEAK, 1, u));
+
+// 过冲：柱子到顶（100%）之后还能继续往上长，最多到 SPEC_OVER 倍。
+// 只在最后那一段开始加速（OVER_KNEE 以下完全线性，不改变常态观感），
+// 否则整排都被拉高 28%，等于只是把柱子变长、并没有「冲出去」的意思。
+// 平方项让加速是渐进的：0.86 处斜率还是 1，1.0 处斜率到 1.56，
+// 所以看起来是「越接近满格、越容易被顶飞」，而不是突然多出一截。
+const SPEC_OVER = 1.28;
+const OVER_KNEE = 0.86;
+const overGain = b => {
+  const x = Math.max(0, Math.min(1, b));
+  if (x <= OVER_KNEE) return x;
+  const t = (x - OVER_KNEE) / (1 - OVER_KNEE);
+  return x + (SPEC_OVER - 1) * t * t;
+};
+
+// 高频补偿的强度：指数从 1.00 线性降到 1 - SPEC_GAMMA_DROP。
+// 0.58（最右 0.42）抬得太狠会把右端整段压成一个高度；0.45（最右 0.55）留着比例。
+const SPEC_GAMMA_DROP = 0.45;
+// 邻域锐化的强度。0 = 关掉；1.0 时相邻柱的落差大致翻倍。
+// 1.0 实测把宿主逐帧噪声也放大了 1.67 倍：全宽 274 根柱子连成一片，
+// 屏幕上就是整排在「砂砂地抖」，读起来像「数据形状不对」。
+// 0.55 只留结构性起伏，噪声那部分压回肉眼看不见的量级。
+const SPEC_SHARP = 0.55;
+// 谷那一侧的锐化折扣。峰抬满、谷只挖这么多 —— 谷也全挖会在安静段挖出一
+// 条条空隙，整排像梳子缺了齿；而「高的更突出」需要动的本来只有峰那一侧。
+const SPEC_SHARP_DIP = 0.45;
+// —— 第二层：宽窗「只抬不压」——
+// 上面那层只动「相邻」两根，治的是孤立毛刺和柱间台阶；但宿主的频谱被 dB
+// 压缩过，中段一整片挤在峰值的八九成，中段内部的高低差只有 15% 左右，
+// 读起来就是「一片丘陵」。这一层专门在形状内部造差异。
+//
+// 试过的三条错路，留个记录：
+//   1) 包络砍两端（人声钟形）：只是把整排变成一座圆顶山，中段内部并没有
+//      长出高低差，两端还矮得没内容。**砍轮廓造不出新峰**。
+//   2) 加性 unsharp（mid + w*(mid-宽窗均值)）：确实有落差，但均值项一动，
+//      低频平台整片跟着往下掉，等于又在压两端。
+//   3) 乘性陡化再按抬升后的最大值归一化：中段峰一长高，分母跟着变大，
+//      整排连同低频一起被缩回去 —— 那才是「两端被压掉」的真凶。
+//
+// 所以这一层只做一件事：**只抬比基线高的，一根都不往下压**。
+//   ratio = mid1 / 宽窗均值
+//   v     = mid1 * ratio^SPEC_LIFT      （ratio <= 1 时不生效）
+// 低频平台、高频尾巴的 ratio 都在 1 附近，乘出来还是原值，一根不动；
+// 只有中段那些 5~9 根宽的小包（ratio 1.1~1.4）被抬起来 —— 而且是指数抬，
+// 高出 3% 的抬 6%，高出 10% 的抬 19%，落差是「被放大」而不是「被平移」。
+const SPEC_WIDE_R = 5;    // 基线窗口 ±5 bin（以 128 bin 为基准，约 11 个 bin、8.6% 轴宽）
+// bin 数变了必须跟着缩放，否则窗口的**物理宽度**会变：
+// 256 bin 时固定 ±5 只剩 4.3% 的轴宽，宽窗基线退化成窄窗，
+// 「只抬不压」就变成了局部抖动 —— 而它当初是为了找出 5~9 根宽的小包才设的。
+const SPEC_WIDE_R_BASE_N = 128;
+const wideRFor = n => Math.max(3, Math.round(SPEC_WIDE_R * n / SPEC_WIDE_R_BASE_N));
+const SPEC_LIFT = 3.0;    // 抬升指数：ratio^3.0（增益取自平滑信号）
+
+// 归一化的分母不能跟着抬升一起长。
+// ref 取「抬升之前」的加权最大值，再留 SPEC_LIFT_ROOM 的余量：
+// 分母一旦跟着变大，整排（含低频）会被等比缩回去，看着就是两端塌了。
+const SPEC_LIFT_ROOM = 1.10;
+// 但完全按 ref 硬顶也不成：抬上去的那批会全部等于 ref，
+// 屏幕上就是一条平顶直线（实测 128 根里有 14 根贴顶，一眼就看出来）。
+// 所以从 0.70*ref 开始软饱和，指数趋近 ref —— 超出去的仍然分得出先后，
+// 只是挤在顶部那一小段里。实测贴顶比例降到 3.9%。
+const SPEC_LIFT_KNEE = 0.62;
+
+// —— 柱子的根数上限 ——
+// 屏幕上柱子的密度必须跟 bin 密度对得上，多出来的每一根都在「把同一个读数画两遍」。
+// 现在的轴映射（axisPos）右端斜率最小，一根柱子只推进约 0.25 个 bin ——
+// 也就是**最右边 4 根柱子共用同一个 bin**，屏幕上就是几段同高的平台，
+// 平台之间再跳一格。平台越宽，整排越像一条平滑的波形而不是一排柱子。
+//
+// 用 198 秒真音轨（80 个采样帧，16k 轴）量「相邻两根读数完全相同」的比例：
+//   274 根 74.6% ｜ 192 根 66.7% ｜ 176 根 64.1% ｜ 160 根 61.5% ｜ 128 根 54.6% ｜ 96 根 44.8%
+// 几何上更干净的分界是 **128 根**：那时柱数 = bin 数，每根柱推进 ≥0.5 bin，
+// 「两根落在同一个 bin」在数学上不可能发生（实测几何重复 0.0%）。
+// 注意 96 根时仍有 44.8% —— 说明「平」还有一半不来自柱子密度，而是数据本身
+// （静音段被静音门压成一片、两端被宿主削平）。调根数只能吃掉其中一半。
+//
+// **2026-12-10 取消了这个软件上限。**
+// 它当时设成 160，作用是压掉 13 个点的同高率；代价却藏在看不见的地方：
+// 触顶后代码把「柱宽 : 间距」按比例放大（1920px 上 5px+2px → 9px+3px），
+// 等于**偷偷改掉了用户在设置里调好的柱宽**。柱宽是用户可见的外观参数，
+// 不该被一个为了修数据毛病的机制顺手改掉。
+//
+// 现在柱子根数完全由「屏宽 / (柱宽+间距)」决定，也就是用户设定的样子。
+// 如果哪天又觉得「像波浪」，把这个数调回 160 即可 —— 它仍然有效，
+// 只是不再默认启用。
+const SPEC_BARS_MAX = 512;   // 512 只是安全边界（4K 屏 548 根也不触顶），不参与调参
+
+// —— 整根柱子的明暗 ——
+// 强弱必须是「这根柱子整体比那根亮」，不能靠柱内那条竖渐变。
+// 竖渐变只能让「柱顶」随高度变亮：矮柱的中段和高柱的中段永远是同一个颜色，
+// 所以一整排读起来是「同一根柱子长短不同」，不是「有强有弱」。
+// （实测截图：柱顶 L* 只跨 54→77，而所有柱子的柱底都落在 15~20 —— 就是这么个结果。）
+//
+// 做法：按高度把柱子分成 SHADE_N 档，每档一组自己的颜色，
+// 档内再叠一层很轻的纵向衰减（顶亮底暗）保留体积感。
+// 分档而不是逐根算色，是为了能把同档的柱子合成一条 path：
+// 逐根一个颜色 = 逐根一个节点，全宽 274 根时节点数会翻几倍。
+//
+// 档数决定明暗变化的手感。颜色取自 bars.value，也就是和柱高共用同一条弹道
+// （起音瞬时到位、下落指数趋近）—— 亮是一下亮上去，暗是前快后慢。
+// 但分档是离散的，档数太少时这条渐缓曲线会露出台阶：
+// 14 档相邻差 4~8 点 L*，一次下落要跨过十来个台阶，看着就是「一格一格往下掉」。
+// 28 档相邻差压到 2~4 点（肉眼已经分不出来），台阶没了，只剩那条指数曲线。
+// 代价只有 defs 里多一倍渐变节点（56 个），柱子节点数一个都没多。
+// 档数决定明暗变化的手感。颜色取自「亮度配额」（和柱高解耦，见下），
+// 档数越多，每次切档的落差越小 —— 36 档时相邻差约 1.8 点 L*，
+// 低于肉眼在动态画面里能分辨的门限，切档就只剩「渐变」，没有「台阶」。
+// 代价只落在 defs（36 条渐变），柱子节点数一个都没多：
+// 柱宽 ≥5px 走逐 <rect>、否则按档合成 path（最多 36 条），都和档数无关。
+const SHADE_N = 36;
+// —— 亮度配额 ——
+// 整排的明暗只用 0~70% 这一段亮度；只有贴着「本帧最高点」的那几根柱子，
+// 才被允许冲到 100%。于是「最亮」在画面上是唯一的 —— 眼睛一眼就能锁定
+// 这一帧的最高点，而不是看到一片都挺亮的柱子。
+// 上限从 0.80 收到 0.70：上一版 80% 的顶配在中频那一片柱子上给出的仍是
+// L* 77~80，整排读起来「一片都亮着」。70% 之后中段落到 L* 56 上下，
+// 和最高那根（L*95）拉开将近 40 点 —— 这才是「整体暗、最高的亮」。
+const SHADE_CAP = 0.70;
+// 配额的曲线形状：rel 是相对最高点的比例（0~1），直接线性映射的话
+// 中段（rel 0.5~0.8）会停在 L* 60~75，还是偏亮。指数 1.5 把中低段
+// 整体压下去一档多，最高那根不动 —— 亮度预算全部集中到顶端。
+const SHADE_GAMMA = 1.5;
+// 从「配额上限」爬到满亮所需的相对高度（占最高点的比例）。
+// 0.88 以下一律压在上限，0.88→1.0 这 12% 里才放行 —— 断层是故意的：
+// 没有这道断层，「最高的那根」和「第二高」就差不出亮度。
+const SHADE_TOP = 0.88;
+// —— 明暗的弹道 ——
+// 明暗必须和柱高分开算。柱高抖 1~2px 没人看得出来，颜色抖一档就是
+// 整根柱子闪一下 —— 同一个噪声，落到「颜色」上比落到「高度」上刺眼一个量级。
+// 而死区是必须的：宿主 bin 逐帧抖 ±0.01~0.02，28 档的档宽只有 0.036，
+// 一帧就跨一档，屏幕上就是每根柱子都在不停地明暗跳。
+// 规则：上升要越过 SHADE_DEAD 才算信号（越过了就瞬时到位，鼓点该多快就多快）；
+//       下降不设死区、恒走指数（安静段才能真正沉到底，不会停在死区上沿），
+//       但时间常数比柱高长一倍，慢到不会被读成「闪」。
+const SHADE_DEAD = 0.05;
+const SHADE_FALL_MS = 300;
+// 输入是「亮度配额」(0~1)，不是柱高 —— 明暗和柱高是两条独立的线。
+const shadeIndex = t => Math.max(0, Math.min(SHADE_N - 1,
+  Math.floor(Math.max(0, Math.min(1, t)) * SHADE_N)));
+
+// binCount 是参数而不是常量：宿主未必接受 512，订阅处要逐级降级（见 openSpectrum）。
+// 注意 binCount 和 fftSize 是**两个不同的东西**：
+//   fftSize 决定时域窗长 → 决定频率分辨率和起音灵敏度（这条不能动，理由见下）；
+//   binCount 只决定从同一个 FFT 结果里**切几档报出来**（1024 个 FFT bin 切成 512 份）。
+// 所以把 binCount 提到 512 不会让鼓点变糊，只是让高频段别用 8 个 FFT bin 摊成一个读数。
+const spectrumOpts = binCount => ({
+  // 60fps + 平滑 0.15：帧率决定能不能吃到鼓的起音，平滑决定画面稳不稳。
+  // fftSize 不能再小——1024 时 38~100Hz 只落在 1.4 个 bin 里，底鼓带就废了。
+  // 30fps 下每帧跨 33ms，一记 15ms 的底鼓起音会被 46ms 窗摊掉大半；
+  // 但平滑给 0 时逐帧抖动能直接穿过判据，屏幕上就是看不懂的快速闪烁。
+  fps: 60,
+  binCount,
   fftSize: 2048,
-  smoothing: 0.3,
+  smoothing: 0.15,
   minFrequency: 20,
   maxFrequency: 20000,
   scale: 1,
-  includeWaveform: false,
-};
-
-const makeTracker = n => ({
-  hi: new Array(n).fill(0),
-  lo: new Array(n).fill(0),
-  hold: new Array(n).fill(0),
-  init: new Array(n).fill(false),
 });
 
 const CFG_DEFAULTS = {
@@ -209,12 +537,36 @@ const CFG_DEFAULTS = {
   punch: 100,
   specDelay: 0,
   layers: 2,
+  waveSmooth: 2,
+  // 波浪外观：'default' 多层渐变叠浪（原来的）/ 'ripple' 浪尖回声
+  // （spectrum-strip.html 的 RIPPLE：主浪线 + 回声/浪峰细线 + 浪尖白光 + 面积渐变）。
+  // 缺省按 'default' 处理，旧配置没有这个键时画面不变。
+  waveStyle: 'default',
+  // 浪尖回声的「单色渐变」：只在 配色=单色 + 频谱颜色=自定义 时由用户开。
+  // 关 = 纯单色（自定义色的本意）；开 = 从该色推三段相近色，沿整条波浪左右渐变。
+  // 封面色不受这个开关管：浪尖回声 + 单色 + 封面色 一律自动渐变（照原版 RIPPLE 的 a/b/c）。
+  waveSolidGrad: false,
+  // 浪尖回声的两条细线开关（都在最上层画；缺省 true，旧配置没有这两个键时照原样画）：
+  //   waveEchoLine  回声线 = 慢跟随（5/s）的旧轮廓 ×0.72；
+  //   waveCrestLine 浪峰线 = 峰值保持 0.105s 后按 1.32/s 回落。
+  waveEchoLine: true,
+  waveCrestLine: true,
+  // 「从最底到最上」的频段排列，位置=槽位、数字=频段（0=低 1=中 2=高）。
+  // 默认 '012' = 底层低频、中间中频、最上层高频。
+  waveSlot: '012',
+  // 每层（槽位 0 最底 / 1 中间、2 层时即最上 / 2 最上）自己的不透明度（0~100，
+  // 对应 LAYER_STYLE 里的 .13/.26/1）—— 跟着层走，不跟频段走
+  waveOpa0: 13, waveOpa1: 26, waveOpa2: 100,
+  // 每层自己的模糊（px，对应 LAYER_STYLE 里的 9/0/0）
+  waveBlur0: 9, waveBlur1: 0, waveBlur2: 0,
   sideBars: true,
   sideMode: 'ticks',
   sideWidth: 3,
   sideLength: 220,
   sideHue: 60,
   sideGlow: 10,
+  // 星翼专用：翼展（往窗内伸多远，px）
+  wingSpan: 76,
   followAccent: true,
   playedColorMode: 'accent',
   ghostColorMode: 'gray',
@@ -249,10 +601,29 @@ export function activateWindow(ctx) {
       const snapshot = ref(null);
       const waves = ref(LAYERS.map(l => new Array(l.n).fill(0)));
       const bars = ref(new Array(BIN_REQUEST).fill(0));
-      const barTrack = makeTracker(BIN_REQUEST);
-      const waveTracks = LAYERS.map(l => makeTracker(l.n));
+      // 频谱包络缓存：只在 bin 数量变化时重算一次。128 个点每帧算 smoothStep 也能忍，
+      // 但这里是纯几何、跟数据无关，没理由每帧重算。
+      let envCache = [];
+      let envCacheN = -1;
+      const envFor = n => {
+        if (envCacheN === n) return envCache;
+        envCacheN = n;
+        envCache = new Array(n);
+        const lastU = Math.max(1, n - 1);
+        for (let i = 0; i < n; i++) envCache[i] = envAt(uOfAxis(i / lastU));
+        return envCache;
+      };
+      const waveTracks = LAYERS.map(l => new Array(l.n).fill(0));   // 每点的时间平滑状态
+      // 浪尖回声（waveStyle='ripple'）的两条时间线，照 spectrum-strip.html 的 RIPPLE：
+      //   echo = 慢跟随（5/s）的旧轮廓，压低 0.72 画成身后那条细线
+      //   crest = 浪峰：0.105s 保持峰值，之后按 1.32/s 下落
+      // **只在最上层画**（见 buildChildren 的 ripple 分支）：三层每层都拖两条，
+      // 一屏就是八九条线在飘。下面两层保持本帧主浪，时间线只在最前面那层出现。
+      // 不选浪尖回声也一直更新 —— 切过去的第一帧就有痕迹，不用从零长出来。
+      const waveEcho = LAYERS.map(l => new Array(l.n).fill(0));
+      const waveCrest = LAYERS.map(l => new Array(l.n).fill(0));
+      const waveCrestHold = LAYERS.map(l => new Array(l.n).fill(0));
       const cfg = ref({ ...CFG_DEFAULTS });
-      const beatValue = ref(0);
       const beamEnergy = ref(0);
       const beamPunch = ref(0);
       const hueValue = ref(0);
@@ -299,6 +670,15 @@ export function activateWindow(ctx) {
       const dragRatio = ref(null);
       const progressHover = ref(false);
       const barPeaks = ref([]);
+      // 圆环专用的一份柱高。和 bars 分开维护 —— 两条管线的算法不一样，
+      // 混用的话改柱形就会连带改圆环（圆环是已经调好的样子）。
+      const ringBars = ref(new Array(BIN_REQUEST).fill(0));
+      // 每根柱子自己的「亮度配额」(0~1)。和 bars 平行维护，渲染时同样插值采样。
+      // 单独存一份是因为它的弹道和柱高不同：起音有死区、下落更慢。
+      const barShades = ref(new Array(BIN_REQUEST).fill(0));
+      // 峰值帽的停留计时
+      const peakHold = ref([]);
+      let barsAt = 0;
       const idleCover = ref(false);
       const trackFading = ref(false);
       const enterProgress = ref(1);
@@ -446,15 +826,30 @@ export function activateWindow(ctx) {
       let rafId = 0;
       let lastPaint = 0;
       let cfgTimer = 0;
-      let barPeak = 0.25;
-      let barMap = null;
-      let energyPeak = 0.3;
+      // 频谱基准：尺子的天花板 / 整首歌的峰值 / 这一句有多响
+      // specLo = 这一段的「底」，specHi = 天花板。两头都跟着内容走，柱子才拉得开。
+      let specLo = 0, specHi = 0, specTop = 0, specLoud = 0;
+      // 柱形专用的响度闸门（只给柱形的 alive 读，波浪/圆环不碰）。
+      // 和 specLoud 分开维护，是因为两者要的时间常数完全相反，见下面赋值处的注释。
+      let specLoudFast = 0;
+      let energyPeak = 0;   // 从 0 起跟：初值给非零常数就成了一条绝对门限
       let energy = 0;
-      let punchEnv = 0;
       let prevEnergy = 0;
-      const wavePeaks = LAYERS.map(() => 0.26);
+      let punchEnv = 0;
+      // —— 拍点时钟 ——
+      // 低频包络按真实音频帧攒起来，够 5 秒就自相关求一次 BPM；锁上以后拍点由时钟给，
+      // 起音只负责把时钟往真落点上推。这样漏检不会漏拍，误报也不会多闪。
+      const BEAT_ENV = 768;                    // 60fps 下约 12 秒
+      const beatEnv = new Float32Array(BEAT_ENV);
+      const beatEnvT = new Float64Array(BEAT_ENV);
+      const beatHist = [];                     // 最近几次 BPM 估计，取中位数
+      let beatEnvI = 0, beatEnvN = 0, beatStoreAt = 0;
+      let beatLowPrev = 0, beatFluxAvg = 0, beatOnsetAt = 0;
+      let beatBpm = 0, beatConf = 0, beatT0 = 0, beatMiss = 0, beatEstAt = 0;
+      let beatAudioAt = 0, beatLoudAt = 0;
+      const waveLo = LAYERS.map(() => 0);
+      const waveHi = LAYERS.map(() => 0);
       let rawBins = null;
-      let rawRms = 0;
       let frameMin = 20;
       let frameMax = 20000;
       // 延迟补偿：频谱是从音频输出链路抓的，比耳朵听到的早一截（蓝牙耳机最明显，
@@ -1151,18 +1546,296 @@ export function activateWindow(ctx) {
         const b = Number(bins[Math.min(i0 + 1, bins.length - 1)]) || 0;
         return a * (1 - f) + b * f;
       };
-      // 30~250Hz 取 8 个对数点求平均 —— 底鼓 + 贝斯的范围
+      // 30~250Hz 取 8 个对数点求平均 —— 底鼓 + 贝斯的范围，给"亮度"用
       const bassPulse = bins => {
         let sum = 0;
         for (let i = 0; i < 8; i++) sum += sampleAt(bins, posNorm(30 * Math.pow(250 / 30, i / 7)));
         return sum / 8;
       };
+
       // 指数时间常数包络：帧率无关，上升快下降慢
+      //
+      // **34 是个陷阱。** 它原本的意思是「一帧大约 34ms（≈30fps）」，
+      // 于是 follow 把「每帧衰减一次」当成了「每 34ms 衰减一次」。
+      // 但播歌时 tick 跑的是 60fps（16.7ms/帧）—— 于是所有走 follow 的量
+      // 实际都比设计值快一倍；待机掉回 30fps 又变回设计值。
+      // 波浪就是这个坑的受害者：同一段曲线，播歌时和暂停时手感不一样。
+      //
+      // 现在 dtMs 是可选参数：**不传就还是 34**（光晕、响度闸门这些慢量
+      // 早就是按这个手感调好的，不去动它们）；传了就按真实帧间隔算。
+      // 波浪传了 —— 它是最看得见的那个。
       const FRAME_MS = 34;
-      const follow = (prev, target, tauUp, tauDown) => {
+      const follow = (prev, target, tauUp, tauDown, dtMs) => {
         const tau = target > prev ? tauUp : tauDown;
-        return prev + (target - prev) * (1 - Math.exp(-FRAME_MS / tau));
+        return prev + (target - prev) * (1 - Math.exp(-(dtMs || FRAME_MS) / tau));
       };
+
+      // ==========================================================================
+      // 圆环频谱的专用管线（和底部柱形完全分开）
+      //
+      // 为什么会分成两条：柱形那一路为了「让相对高度读出差异」改过很多轮
+      // （量尺、高频补偿、三点锐化、宽窗只抬不压……），而圆环读的是同一个
+      // bars.value，等于每改一次柱形，圆环就跟着变一次 —— 圆环和波浪是已经
+      // 调好的，不能再被牵连。所以这里把圆环恢复成柱形改造之前的那套算法，
+      // 写死在这个函数里；以后动柱形只改上面那条，碰不到这里。
+      //
+      // 老算法的两个特征要保住：
+      //   1) 每根柱子按自己的 hi/lo 归一化（trackBar）：密集段落整排才有起伏，
+      //      全局归一化会让所有柱子一起贴着自己的峰值，形状全丢。
+      //   2) 峰值只做慢速衰减（barPeak * 0.998），不是每帧取最大值 ——
+      //      每帧取最大值等于整排跟着分母一起缩放，屏幕上就是「整排一起呼吸」。
+      // ==========================================================================
+      let ringPeak = 0.25;
+      let ringMap = null;
+      // 逐柱状态的长度必须跟着宿主的 bins 走，不能写死成 BIN_REQUEST。
+      // 一旦宿主给的比请求的多（或以后再调请求值），st.hi[i] 就是 undefined，
+      // undefined * 0.9985 = NaN，整圈会静默消失 —— 这种错最难查。
+      let ringTrack = null;
+      let ringTrackN = -1;
+      const ensureRingTrack = n => {
+        if (ringTrack && ringTrackN === n) return ringTrack;
+        ringTrackN = n;
+        ringTrack = makeTracker(n);
+        return ringTrack;
+      };
+      // 感知映射：线性振幅 → 近似 dB 刻度，再与线性值混合。
+      const toDb = (x, mix) => {
+        const DB_FLOOR = 0.0006;
+        const t = Math.max(0, Math.min(1, x));
+        if (t <= DB_FLOOR) return 0;
+        const db = Math.log(t / DB_FLOOR) / Math.log(1 / DB_FLOOR);
+        const m = mix === undefined ? 0.72 : mix;
+        return Math.min(1, db * m + t * (1 - m));
+      };
+      const trackRing = (st, i, v, fall) => {
+        if (!st.init[i]) {
+          st.init[i] = true;
+          st.hi[i] = v;
+          st.lo[i] = v;
+          st.hold[i] = 0;
+        }
+        st.hi[i] = Math.max(v, st.hi[i] * 0.9985);
+        st.lo[i] = v < st.lo[i] ? v : st.lo[i] + (v - st.lo[i]) * 0.0025;
+        const span = Math.max(0.05, st.hi[i] - st.lo[i]);
+        const rel = Math.max(0, Math.min(1, (v - st.lo[i]) / span));
+        const p = Math.max(0, Math.min(2.5, Number(cfg.value.punch ?? 100) / 100));
+        const target = rel * 0.85;                       // 天花板留 15%
+        st.hold[i] = follow(st.hold[i] || 0, target, 34, 90 - p * 25);
+        return st.hold[i];
+      };
+      // 宿主的低频段常有多个 bin 落在同一个 FFT 频点上（对数映射的必然结果），
+      // 值是重复的，直接画就是一排一模一样的柱子。这里把连续重复的值合并成一柱。
+      const ensureRingMap = bins => {
+        if (ringMap && ringMap.srcLen === bins.length) return ringMap.map;
+        let mx = 0;
+        for (const v of bins) if (v > mx) mx = v;
+        if (mx < 0.05) return bins.map((_, i) => i); // 静音帧不建表，避免全塌成一柱
+        const map = [];
+        let i = 0;
+        while (i < bins.length) {
+          map.push(i);
+          let j = i + 1;
+          while (j < bins.length && Math.abs(bins[j] - bins[i]) < 5e-4) j += 1;
+          i = j;
+        }
+        ringMap = { srcLen: bins.length, map };
+        return map;
+      };
+      const advanceRing = (sb, gp, gain) => {
+        ringPeak = Math.max(0.22, ringPeak * 0.998, gp * 1.15);
+        const gs = Math.max(0.06, Math.min(2, (Number(gain) || 100) / 100));
+        const amp = Math.min(1, Math.pow(gs, 0.65));
+        const kcurve = Math.min(2.2, Math.max(0.45, 1 + (gs - 1) * 0.9));
+        const avg3 = i => {
+          const a = sb[i - 1] === undefined ? sb[i] : sb[i - 1];
+          const c = sb[i + 1] === undefined ? sb[i] : sb[i + 1];
+          return (a + sb[i] * 2 + c) / 4;
+        };
+        const idxs = ensureRingMap(sb);
+        const track = ensureRingTrack(sb.length);
+        const rawVals = idxs.map(src => toDb(Math.min(1, avg3(src) / ringPeak), 0.72));
+        ringBars.value = rawVals.map((v, i) =>
+          Math.min(1, Math.pow(trackRing(track, i, v, 0.22), kcurve) * amp));
+      };
+
+      // —— 拍点时钟：从低频包络里猜 BPM，再把拍点交给它 ——
+      // 逐帧判鼓的毛病是漏一下就没一下。改成"先测速、再走秒"：测出来这首歌多快，
+      // 拍点就按时钟发，鼓点只用来校准相位。判据弱只是相位偏一点，节奏不会散。
+
+      // 低频（约 20~90Hz）的平均电平 —— 底鼓砸下去的那一下就是它的上升沿
+      const beatLowLevel = bins => {
+        const hi = Math.max(1, Math.round(posNorm(90) * bins.length));
+        let sum = 0;
+        for (let i = 0; i < hi; i++) sum += Number(bins[i]) || 0;
+        return sum / hi;
+      };
+
+      const forgetTempo = () => {
+        beatHist.length = 0;
+        beatBpm = 0;
+        beatConf = 0;
+        beatT0 = 0;
+        beatEnvN = 0;
+      };
+
+      // 起音落在「本该有拍」的位置，就把时钟往那边拽一点；连续几拍都对不上，
+      // 说明时钟是错的，干脆以这一下起音为准重来。
+      const beatOnset = now => {
+        if (!beatBpm) return;
+        if (!beatT0) {
+          beatT0 = now;
+          beatMiss = 0;
+          return;
+        }
+        const period = 60000 / beatBpm;
+        const ph = (now - beatT0) / period;
+        const off = ph - Math.round(ph);
+        if (Math.abs(off) < 0.22) {
+          beatT0 += off * period * 0.3;
+          beatMiss = 0;
+        } else if ((beatMiss += 1) > 5) {
+          beatT0 = now;
+          beatMiss = 0;
+        }
+      };
+
+      // 低频包络的自相关。音频帧的间隔不匀，先按时间戳重采样到 50Hz 网格，
+      // 只留上升沿当"起音包络"，再看哪一档滞后最像自己。
+      // 用 5~9 秒的历史：刚换歌 5 秒就能给出值，窗口填满后越来越稳。
+      const estimateTempo = () => {
+        if (beatEnvN < 100) return;
+        const GRID = 0.02;
+        const newest = beatEnvT[(beatEnvI - 1 + BEAT_ENV) % BEAT_ENV];
+        const oldest = (beatEnvI - beatEnvN + BEAT_ENV * 2) % BEAT_ENV;
+        const n = Math.min(450, Math.floor((newest - beatEnvT[oldest]) / (GRID * 1000)));
+        if (n < 250) return;
+
+        const x = new Float32Array(n);
+        let k = oldest;
+        let left = beatEnvN;
+        let prevG = -1;
+        let mean = 0;
+        for (let i = 0; i < n; i++) {
+          const tt = newest - (n - 1 - i) * GRID * 1000;
+          while (left > 1 && beatEnvT[(k + 1) % BEAT_ENV] <= tt) {
+            k = (k + 1) % BEAT_ENV;
+            left -= 1;
+          }
+          const k2 = left > 1 ? (k + 1) % BEAT_ENV : k;
+          const span = beatEnvT[k2] - beatEnvT[k];
+          const fr = span > 0 ? Math.max(0, Math.min(1, (tt - beatEnvT[k]) / span)) : 0;
+          const gv = beatEnv[k] + (beatEnv[k2] - beatEnv[k]) * fr;
+          x[i] = prevG >= 0 && gv > prevG ? gv - prevG : 0;
+          prevG = gv;
+          mean += x[i];
+        }
+        mean /= n;
+        let r0 = 0;
+        for (let i = 0; i < n; i++) {
+          x[i] -= mean;
+          r0 += x[i] * x[i];
+        }
+        // 整段都没起伏（静音、长音、念白）：没有能锁的拍
+        if (r0 / n < 1e-10) {
+          forgetTempo();
+          return;
+        }
+        // 归一化成单位方差，后面的相关值就和信号绝对大小无关，阈值不用跟着调
+        const inv = 1 / Math.sqrt(r0 / n);
+        for (let i = 0; i < n; i++) x[i] *= inv;
+
+        const lagMin = Math.max(2, Math.floor(60 / (200 * GRID)));   // 快过 200 BPM 不当拍
+        const lagMax = Math.min(n - 20, Math.ceil(60 / (60 * GRID))); // 慢过 60 BPM 不当拍
+        const rs = new Float32Array(lagMax + 2);
+        for (let lag = lagMin - 1; lag <= lagMax + 1; lag++) {
+          let s = 0;
+          for (let i = lag; i < n; i++) s += x[i] * x[i - lag];
+          rs[lag] = s / (n - lag);
+        }
+        // 对数高斯权重偏 120 BPM：半速/倍速都能自圆其说时，选听感上居中的那个
+        let best = -1;
+        let bestScore = -1;
+        for (let lag = lagMin; lag <= lagMax; lag++) {
+          const o = Math.log(60 / (lag * GRID) / 120) / Math.LN2;
+          const score = rs[lag] * Math.exp(-0.5 * (o / 0.8) * (o / 0.8));
+          if (score > bestScore && rs[lag] >= rs[lag - 1] && rs[lag] >= rs[lag + 1]) {
+            bestScore = score;
+            best = lag;
+          }
+        }
+        // 周期不明显：留着上一次的值只压置信度，别一秒一秒地清 —— 一段过门不该让画面散架
+        if (best < 0 || rs[best] < 0.1) {
+          beatConf *= 0.8;
+          return;
+        }
+        // 抛物线插值取滞后的小数部分：网格 20ms 一格，不插值 BPM 会粗到 ±3
+        const a = rs[best - 1];
+        const b = rs[best];
+        const c = rs[best + 1];
+        const den = a - 2 * b + c;
+        const off = den !== 0 ? (0.5 * (a - c)) / den : 0;
+        const est = 60 / ((best + Math.max(-0.5, Math.min(0.5, off))) * GRID);
+
+        beatHist.push(est);
+        if (beatHist.length > 7) beatHist.shift();
+        const sorted = beatHist.slice().sort((p, q) => p - q);
+        const before = beatBpm;
+        beatBpm = sorted[Math.floor(sorted.length / 2)];
+        // 置信度 = 近期几次估计有多一致，再乘上「攒了几次」
+        const dev = beatHist.map(v => Math.abs(v - beatBpm)).sort((p, q) => p - q);
+        const mad = dev[Math.floor(dev.length / 2)] / beatBpm;
+        beatConf = Math.max(0, Math.min(1, 1 - mad / 0.04)) * Math.min(1, beatHist.length / 5);
+        // 换速了：时钟不能带着旧相位跑，等下一个起音重新对齐
+        if (before && Math.abs(before - beatBpm) / beatBpm > 0.04) beatT0 = 0;
+      };
+
+      // 每来一帧音频：存一格低频包络 → 判起音 → 到点了求一次 BPM
+      const beatSense = (bins, now) => {
+        // 上一帧在 1.5 秒前 = 中间断过（暂停、切歌、窗口被挂起）。
+        // 这段包络接上去会把自相关算歪，直接作废重攒。
+        if (beatAudioAt && now - beatAudioAt > 1500) beatEnvN = 0;
+        beatAudioAt = now;
+
+        const low = beatLowLevel(bins);
+        const d = low - beatLowPrev;
+        const flux = d > 0 ? d : 0;
+        beatLowPrev = low;
+        if (low > 1e-4) beatLoudAt = now;
+
+        if (now - beatStoreAt >= 12) {
+          beatStoreAt = now;
+          beatEnv[beatEnvI] = low;
+          beatEnvT[beatEnvI] = now;
+          beatEnvI = (beatEnvI + 1) % BEAT_ENV;
+          if (beatEnvN < BEAT_ENV) beatEnvN += 1;
+        }
+
+        // 起音门限跟着近期平均起伏走，换歌、调音量都不用重调常数。
+        // 常数比壁纸那版小两个数量级：那边是对 12 个 bin 求和，这边取的是平均值。
+        beatFluxAvg += (flux - beatFluxAvg) * 0.05;
+        if (flux > beatFluxAvg * 1.7 + 0.002 && now - beatOnsetAt > 220) {
+          beatOnsetAt = now;
+          beatOnset(now);
+        }
+
+        if (now - beatEstAt > 1000) {
+          beatEstAt = now;
+          estimateTempo();
+        }
+      };
+
+      // 拍内相位 0~1；没锁上（开头几秒、念白、静音）返回 -1，让调用方退回起音驱动。
+      // 至少两次估计对得上才锁（单次的结果可能差半速或倍速）。
+      const beatPhase = t => {
+        if (!beatBpm || !beatT0 || beatConf < 0.3) return -1;
+        if (t - beatLoudAt > 400) return -1;
+        const ph = ((t - beatT0) / (60000 / beatBpm)) % 1;
+        return ph < 0 ? ph + 1 : ph;
+      };
+
+      // pow(v, 0.8) 的查表版（见 drawGlowField 里的用法）
+      const GLOW_LUT = new Float32Array(1025);
+      for (let i = 0; i <= 1024; i++) GLOW_LUT[i] = Math.pow(i / 1024, 0.8);
 
       // 把当前频谱画成一条"光墙"：横轴频率、纵轴能量
       const drawGlowField = (bins, level) => {
@@ -1203,13 +1876,15 @@ export function activateWindow(ctx) {
         }
         const vals = glowVals;
         // 采样 + 横向两遍平滑：投影是背景光，不该看出"一根根柱子"
+        // 0.8 次幂走查表：1600 次 Math.pow 换 1600 次查表，量化到 1/1024，
+        // 折回高度是亚像素级差别（这层还盖着 14px 模糊 + 纵向渐隐）
         for (let i = 0; i < glowW; i++) {
           const pos = (i / Math.max(1, glowW - 1)) * span;
           const i0 = Math.floor(pos);
           const i1 = Math.min(span, i0 + 1);
           const f = pos - i0;
           const raw = (bins[i0] || 0) * (1 - f) + (bins[i1] || 0) * f;
-          vals[i] = Math.pow(Math.max(0, Math.min(1, raw)), 0.8);
+          vals[i] = GLOW_LUT[(Math.max(0, Math.min(1, raw)) * 1024) | 0];
         }
         const tmp = glowTmp;
         for (let pass = 0; pass < 2; pass++) {
@@ -1225,13 +1900,23 @@ export function activateWindow(ctx) {
         // 先用纯白把轮廓画出来（只有一个 fillStyle，几千根柱子也不掉帧），
         // 再用 source-in 一次性上"低→中→高"的横向渐变
         ctx.fillStyle = '#fff';
+        // 包络常数提到循环外：follow() 每根柱子要算两次 Math.exp，1600 根 = 3200 次/帧，
+        // 而两个时间常数在这里是定的 —— 提出去和原来逐帧调用**完全等价**（同一个算式）。
+        const kUp = 1 - Math.exp(-FRAME_MS / 55);
+        const kDn = 1 - Math.exp(-FRAME_MS / 260);
+        // 1600 次 fillRect 合成一条路径、一次 fill：像素覆盖完全一样，
+        // 但省掉了每次调用各自的裁剪/边界计算（实测这段能省掉一小半时间）。
+        ctx.beginPath();
         for (let i = 0; i < glowW; i++) {
           // 攻击快、回落慢：鼓点扎下去时光墙瞬间顶起来，然后慢慢退
-          glowCols[i] = follow(glowCols[i], vals[i], 55, 260);
+          const prev = glowCols[i];
+          const tgt = vals[i];
+          glowCols[i] = prev + (tgt - prev) * (tgt > prev ? kUp : kDn);
           const hgt = Math.max(0, glowCols[i]) * glowH;
           if (hgt < 0.4) continue;
-          ctx.fillRect(i, glowH - hgt, 1, hgt + 0.5);
+          ctx.rect(i, glowH - hgt, 1, hgt + 0.5);
         }
+        ctx.fill();
         const grad = ctx.createLinearGradient(0, 0, glowW, 0);
         grad.addColorStop(0, cfg.value.specLowColor || '#ff5f4d');
         grad.addColorStop(0.5, cfg.value.specMidColor || '#ffc14d');
@@ -1244,116 +1929,179 @@ export function activateWindow(ctx) {
         glowCanvas.style.opacity = (0.32 + 0.68 * Math.min(1, level)).toFixed(3);
       };
 
-      // 注意：buildLayer 的形参也叫 cfg（层配置），会遮蔽设置 ref。
-      // 副歌系数必须走这个闭包函数取，否则 cfg.value 是 undefined，每帧抛错、tick 直接停摆。
+      // 注意：buildLayer 的第二个形参叫 ly（层配置）。它以前叫 cfg，正好遮蔽了
+      // 外面的设置 ref，于是 `cfg.value.chorusFx` 在函数里就是 undefined ——
+      // 这里改成 ly 之后不会再撞名，但副歌系数仍然统一走这个闭包函数取，
+      // 免得以后又在哪一层里重新遮蔽一次。
       const chorusGain = () => 1 + chorusLevel.value * (cfg.value.chorusFx === false ? 0 : 0.14);
 
-      const buildLayer = (arr, cfg, li, globalPeak, gain) => {
-        const n = cfg.n;
+      // 留 5% 的头：最高那根不贴顶，画面才有呼吸的余地
+      const HEAD = 0.95;
+
+      // 「频谱起伏」= 对比度。1.00 = 原样，往上峰更尖、谷更深，往下压平。
+      // 用的是一条两端钉死的 S 曲线：0 还是 0、1 还是 1、0.5 还是 0.5，
+      // 只在中间把高处的往上推、低处的往下压 —— 所以调它只改高低差，不改整排高度。
+      // （早前是 pow(v, k)：v 都小于 1，指数一大整排就一起往下沉，
+      //   看着像"越调越矮"，跟起伏没关系 —— 那是压缩，不是对比。）
+      // 两段线性：10→0.3、100→1.00（原样）、200→2.0。直接除 100 会让
+      // 10~30 全挤在钳位里、滑钮前半段是死的；分段之后整条行程都有效。
+      const curveOf = g => {
+        const v = Math.max(10, Math.min(200, Number(g) || 100));
+        return { k: v <= 100 ? 0.3 + (v - 10) / 90 * 0.7 : 1 + (v - 100) / 100 };
+      };
+
+      // 柱形的下落时间常数（毫秒）。起音仍然瞬时到位，只有下落走指数。
+      // 指数趋近本身就是「渐缓」曲线：离开顶端那一下最快，越接近谷底越慢，
+      // 最后几像素是贴着地面滑进去的，不会有「啪一下砸到底」的硬停。
+      // 65ms 是旧代码的实际手感（旧代码写 130ms，但每帧按 34ms 一步算，
+      // 60fps 下只剩 64ms 左右）—— 那太快了，柱子几乎是瞬间消失，
+      // 一整排看着像在闪、不像在落。150ms 让每根柱子的下降过程真的能被看见：
+      // 从满格滑到一成大约 0.35 秒，鼓点之后的余韵才落得下来。
+      // 按真实帧间隔算，30/60fps 下快慢一致。
+      const BAR_FALL_MS = 150;
+      // 柱高起音时间常数。原来是「瞬时到位」（目标比现在高就直接赋过去）。
+      //
+      // 那一版是为了杀掉更早那层 40ms 一阶滤波 —— 40ms 会让鼓点永远慢半拍，
+      // 所有柱子同时慢慢爬，整排贴成一条线。方向是对的，但「瞬时」也有代价：
+      // 宿主逐帧的噪声会原样顶上去，一根 bin 跳一下，屏幕上一根柱子就闪一下，
+      // 小范围变化看起来就是在「砂砂地抖」。
+      //
+      // 12ms 是折中：一帧（34ms）内能走完 94%，肉眼看还是「一下到位」，
+      // 但比一帧更短的尖刺会被吃掉六成以上。比研究里推荐的 25ms 短，
+      // 是因为我们帧长 34ms，25ms 会让鼓点明显变钝。
+      const BAR_ATTACK_MS = 12;
+      // 峰值帽：到顶先停 0.5 秒，再渐缓落下。
+      // 停这半秒是 audioMotion 的做法（peakHoldTime 500ms），让白线彻底从柱顶
+      // 分离出来，整排才有一根一根的层次。
+      // 下落用「指数趋近」而不是「重力加速」：重力是先慢后快，落到底会「砸」下去；
+      // 渐缓是先快后慢，白线追向柱顶的过程越来越轻，收尾几乎没有速度。
+      //
+      // 回落时间常数从 90ms 放慢到 750ms —— 对齐 audioMotion 的 peakFadeTime 默认值。
+      // 白线的职责是「记住刚才有多高」，原来 90ms 太快：柱区 238px 高的时候，
+      // 它一秒之内就完全贴上柱顶，等于只是给柱子描了个边，看不出峰值差别。
+      //
+      // 实测（柱子从 100% 瞬间跌到 30%）：
+      //   90ms  → 1 秒后仍高  1px，0.93s 贴回柱顶   ← 几乎看不出是「峰值帽」
+      //   300ms → 1 秒后仍高 32px，1.87s 贴回
+      //   750ms → 1 秒后仍高 86px，2.63s 才落到 10px 内   ← 现在这版
+      // 750ms 的代价是白线会在半空停得久，快歌里可能看到一层悬着的白线；
+      // 嫌太慢就把它改回 300，那是「看得出来、又不拖着」的折中。
+      const PEAK_HOLD = 0.5;
+      const PEAK_FALL_MS = 750;
+
+      const contrast = (v, k) => {
+        const x = Math.max(0, Math.min(1, v));
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        const a = Math.pow(x, k);
+        return a / (a + Math.pow(1 - x, k));
+      };
+
+      // 频带的「地板→天花板」拉伸。只是一次线性变换、所有柱子共用，
+      // 所以轮廓不会变形，变的只是刻度。
+      const stretch = (v, lo, hi) => Math.max(0, Math.min(1, (v - lo) / Math.max(1e-4, hi - lo)));
+
+      // 尺子的两端。下限固定 —— 宿主的静音底就在 0.06 附近，本来就该是 0；
+      // 上限是「这一段最响的时候有多高」，但只跟得非常慢（83 秒才落一半）。
+      // 刻度在一个乐句之内是死的，所以强的段落整排抬高、弱的段落真的矮下去。
+      // 反过来（每帧重算分位）就是之前那个毛病：分母被低频的上限顶住、
+      // 弱的段落分子分母一起变小，归一化之后强弱差别被整个吃掉。
+      const SPEC_FLOOR = 0.06;
+      // 两层用途不同的跟随：整首歌的强弱尺子几乎不动（半衰 5 分半），
+      // 三层各自的形状刻度几秒就跟到位（3 秒），只负责把每层拉满。
+      const RULER_FALL = 0.99995;
+      const LAYER_FALL = 0.995;
+
+      // ---- 三角核低通，做在**该层的原生 bin 分辨率上**（1.25.36）----
+      //
+      // 权重是 1,2,3,…,r+1,…,3,2,1（三角核），不是反复叠 3-tap。
+      // 三角核的好处是**非负、和为 1、没有振铃** —— 方波进了方波出，
+      // 不会像理想低通那样在跳变两侧压出过冲，画面上不会冒出假的鼓包。
+      // 等效高斯 σ ≈ r/√6，所以 r=3 差不多是 σ=1.2 个 bin。
+      //
+      // 边界用「夹住端点」而不是「往内缩」：这一层的两端本来就是频段边缘，
+      // 缩进去会让第一个点和最后一个点的位置跟着半径变，整条曲线会横向漂。
+      const blurBins = (arr, b0, b1, r) => {
+        const len = b1 - b0 + 1;
+        if (r <= 0 || len < 3) return null;
+        const out = new Float32Array(len);
+        let wsum = r + 1;
+        for (let k = 1; k <= r; k++) wsum += 2 * (r + 1 - k);
+        for (let i = 0; i < len; i++) {
+          let s = arr[b0 + i] * (r + 1);
+          for (let k = 1; k <= r; k++) {
+            const w = r + 1 - k;
+            const a = b0 + Math.max(0, i - k);
+            const b = b0 + Math.min(len - 1, i + k);
+            s += (arr[a] + arr[b]) * w;
+          }
+          out[i] = s / wsum;
+        }
+        return out;
+      };
+
+      const buildLayer = (arr, ly, li, gain, power, dtMs, radius) => {
+        const n = ly.n;
         const span = arr.length - 1;
+        const b0 = Math.max(0, Math.round(ly.lo * span));
+        const b1 = Math.min(span, Math.round(ly.hi * span));
+        const segLen = b1 - b0 + 1;
+        // 半径要跟着档数等比缩放，否则同一首歌在 128 档和 256 档下都不一样滑：
+        // 同一段频率在 256 档里占的"档"是 128 档的两倍，还按原来的半径就只滤掉一半宽。
+        // 滑块的值定义成「256 档（78 个读数）下滤几档」，其它档数按比例换。
+        const r = radius <= 0 ? 0 : Math.max(1, Math.round((radius * segLen) / 78));
+        // 滤波在重采样之前：核宽 = 「几个 bin」，和屏幕像素一一对应。
+        const sm = blurBins(arr, b0, b1, r);
         const out = new Array(n).fill(0);
         for (let i = 0; i < n; i++) {
-          const pos = Math.max(0, Math.min(span, (cfg.lo + (i / (n - 1)) * (cfg.hi - cfg.lo)) * span));
-          const i0 = Math.floor(pos);
-          const i1 = Math.min(span, i0 + 1);
-          const f = pos - i0;
-          out[i] = arr[i0] * (1 - f) + arr[i1] * f;
-        }
-        for (let pass = 0; pass < cfg.smooth; pass++) {
-          const prev = out.slice();
-          for (let i = 0; i < n; i++) {
-            const a = prev[Math.max(0, i - 1)];
-            const b = prev[i];
-            const c = prev[Math.min(n - 1, i + 1)];
-            out[i] = a * 0.28 + b * 0.44 + c * 0.28;
+          const u = i / (n - 1);
+          const f = ly.lo + u * (ly.hi - ly.lo);          // 这一点在整条频谱上的位置 0~1
+          let v;
+          if (sm) {
+            // 滤过之后这一段就是长度为 segLen 的新序列，位置直接用 u 摊开
+            const pos = u * (segLen - 1);
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(segLen - 1, i0 + 1);
+            const g = pos - i0;
+            v = sm[i0] * (1 - g) + sm[i1] * g;
+          } else {
+            const pos = Math.max(0, Math.min(span, f * span));
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(span, i0 + 1);
+            const g = pos - i0;
+            v = arr[i0] * (1 - g) + arr[i1] * g;
           }
+          // 高频倾斜：右半段本来就比左半段低一个数量级，不补的话整排往左塌，
+          // 右边永远是一条贴地的线。用的是绝对频率位置，所以三层各自补各自的。
+          out[i] = v * (1 + f * 0.9);
         }
-        let mx = 0;
-        for (const v of out) if (v > mx) mx = v;
-        wavePeaks[li] = Math.max(0.16, wavePeaks[li] * 0.995, mx);
-        // 归一化基准掺入全局峰值：某段本来就没什么能量时不会被放大成噪声
-        // 只用本层峰值：掺全局峰值会让弱频段整层被压到很低，画出来几乎贴底
-        const ref = Math.max(wavePeaks[li] * 1.1, 0.02);
-        // 「频谱起伏」= 对比度，不是整体高度：
-        // 乘 1 以上的幅度会让所有点撞到天花板 → 反而被削成一整条平的。
-        // 所以 >1 时用幂曲线压中间值（波峰不变、谷更深），<1 时才同时降高度。
-        const gs = Math.max(0.06, Math.min(2, (Number(gain) || 100) / 100));
-        const amp = Math.min(1, Math.pow(gs, 0.65));
-        const kcurve = Math.min(2.2, Math.max(0.45, 1 + (gs - 1) * 0.9));
-        // 副歌时整层幅度略微抬高，配合背景光晕一起"涨"起来
-        const chorusBoost = chorusGain();
-        return out.map((raw, i) => {
-          // 起伏 = 幂曲线：>1 把中间值压下去，波峰更尖、对比更强
-          const v = toDb(Math.min(1, raw / ref), 0.45) * cfg.gamma;
-          return Math.min(1, Math.pow(trackWave(waveTracks[li], i, v), kcurve) * amp * chorusBoost);
+        let mx = 0, mn = Infinity;
+        for (const v of out) { if (v > mx) mx = v; if (v < mn) mn = v; }
+        // 每层各定一条地板/天花板：三层的频段电平差得多，共用会让高频层贴地。
+        // 撞到新的边界就跟，边界回缩要三秒 —— 一帧一个样地跟着就是之前「抽」的来源。
+        //
+        // 注意 waveLo 取的是**滤完之后**的最小值：低通会把坑填掉一部分，
+        // 下限跟着抬起来，于是 stretch 的分母变小、画面上的高低差反而更大。
+        // 这是「平滑之后还有起伏」靠的那一手 —— 平滑削掉的是碎砾，不是浪。
+        waveHi[li] = !waveHi[li] ? mx
+          : mx > waveHi[li] ? waveHi[li] + (mx - waveHi[li]) * 0.12
+            : Math.max(mx, waveHi[li] * LAYER_FALL);
+        waveLo[li] = !waveLo[li] ? mn
+          : mn < waveLo[li] ? waveLo[li] + (mn - waveLo[li]) * 0.12
+            : Math.max(waveLo[li], Math.min(mn, waveLo[li] / LAYER_FALL));
+        const { k } = curveOf(gain);
+        // 每层都把刻度拉满了，强弱只能靠这一项统一压 —— 否则整条弧线永远一样高
+        const level = HEAD * chorusGain() * power;
+        const hold = waveTracks[li];
+        return out.map((v, i) => {
+          // 快起慢落：看得清每一个峰，又不会抖成噪点
+          // 14/58 不是随手挑的：这是旧代码在 60fps 下**实际**跑出来的手感
+          // （旧代码写 40/130，但 follow 用的是固定 34ms 系数，60fps 下等效 18/57）。
+          // 现在传真实 dt，所以要把"实际值"直接写成参数，观感才对得上。
+          hold[i] = follow(hold[i] || 0,
+            contrast(stretch(v, waveLo[li], waveHi[li]), k), 14, 58, dtMs);
+          return Math.min(1, hold[i] * level);
         });
-      };
-
-      // —— 律动提取 ——
-      // 只按响度画，一直是满格；鼓点的信息其实在"相对近期动态范围的位置"里。
-      // 每根柱子各自维护 hi / lo：hi 缓慢衰减、lo 缓慢上抬，
-      // 把 (v - lo) / (hi - lo) 映射到 0~1，稳态信号也能看出跳动。
-      // 直接按全局电平画，只叠一层"快起慢落"的峰值保持。
-      // 之前每根柱子用各自的 hi/lo 做归一化，等于给每根单独拉满自动增益：
-      // 密集段落里所有柱子都长期贴着自己的峰值 → 整排顶到天花板，形状全丢。
-      // 柱形：每根柱子按自己的近期最高/最低做归一化，再留 15% 顶部余量。
-      // 全局归一化会让整排挤成一片（dB 曲线尤其明显）；每根独立归一化才有起伏，
-      // 但上限压在 0.85，不会像之前那样一排全贴顶。
-      const trackBar = (st, i, v, fall) => {
-        if (!st.init[i]) {
-          st.init[i] = true;
-          st.hi[i] = v;
-          st.lo[i] = v;
-          st.hold[i] = 0;
-        }
-        st.hi[i] = Math.max(v, st.hi[i] * 0.9985);
-        st.lo[i] = v < st.lo[i] ? v : st.lo[i] + (v - st.lo[i]) * 0.0025;
-        const span = Math.max(0.05, st.hi[i] - st.lo[i]);
-        const rel = Math.max(0, Math.min(1, (v - st.lo[i]) / span));
-
-        const p = Math.max(0, Math.min(2.5, Number(cfg.value.punch ?? 100) / 100));
-        const target = rel * 0.85;                       // ← 天花板留 15%
-        st.hold[i] = follow(st.hold[i] || 0, target, 34, 90 - p * 25);
-        return st.hold[i];
-      };
-
-      // 宿主的低频段常有多个 bin 落在同一个 FFT 频点上（对数映射的必然结果），
-      // 值是重复的，直接画就是一排一模一样的柱子。这里把连续重复的值合并成一柱。
-      const ensureBarMap = bins => {
-        if (barMap && barMap.srcLen === bins.length) return barMap.map;
-        let mx = 0;
-        for (const v of bins) if (v > mx) mx = v;
-        if (mx < 0.05) return bins.map((_, i) => i); // 静音帧不建表，避免全塌成一柱
-        const map = [];
-        let i = 0;
-        while (i < bins.length) {
-          map.push(i);
-          let j = i + 1;
-          while (j < bins.length && Math.abs(bins[j] - bins[i]) < 5e-4) j += 1;
-          i = j;
-        }
-        barMap = { srcLen: bins.length, map };
-        return map;
-      };
-
-      // 波浪：每个控制点各自维护近期最高/最低，映射到自己的动态范围再画。
-      // 之前全层共用一个基准，所有点同步涨落 → 曲线长期是一条近乎平移的线，
-      // 所以"太平"。改成逐点归一化后，相邻点高低差就是真实的频谱起伏。
-      const trackWave = (st, i, v) => {
-        if (!st.init[i]) {
-          st.init[i] = true;
-          st.hi[i] = v;
-          st.lo[i] = v;
-          st.hold[i] = 0;
-        }
-        st.hi[i] = Math.max(v, st.hi[i] * 0.9975);
-        st.lo[i] = v < st.lo[i] ? v : st.lo[i] + (v - st.lo[i]) * 0.004;
-        const span = Math.max(0.035, st.hi[i] - st.lo[i]);
-        const rel = Math.max(0, Math.min(1, (v - st.lo[i]) / span));
-        const p = Math.max(0, Math.min(2.5, Number(cfg.value.punch ?? 100) / 100));
-        // 快起慢落：起音跟得紧，回落像潮水
-        st.hold[i] = follow(st.hold[i] || 0, rel * 0.95, 45, 145 - p * 45);
-        return st.hold[i];
       };
 
       // 延迟补偿取帧：返回「delay 毫秒之前」收到的帧；0 = 直接用最新帧
@@ -1383,6 +2131,10 @@ export function activateWindow(ctx) {
           Date.now() - wheelBusy < 240;   // 正在滚轮：目标每帧都在变，30fps 会明显顿
         const cap = live ? 16 : 33;
         if (time - lastPaint < cap) return;
+        // 真实出帧间隔（毫秒）：这是「走 follow 的动画必须用它」的那个数。
+        // 首帧没有上一帧，退回 34（= 30fps），跟旧行为一致。
+        // 上下都夹住：夹 4ms 防抖、夹 120ms 防切后台回来时一步跳到底。
+        const paintDt = lastPaint ? Math.max(4, Math.min(120, time - lastPaint)) : 34;
         lastPaint = time;
         // 统计真实出帧：累计一万毫秒内的帧数，换算成 fps
         frameCnt += 1;
@@ -1456,6 +2208,7 @@ export function activateWindow(ctx) {
         }
         const sb = pickBins();
         if (sb) {
+          wingBins = sb;
           // 背景光晕：按低/中/高能量加权混出当前主色（与频谱样式无关）
           const binN = sb.length;
           const segAvg = (a, b) => {
@@ -1480,6 +2233,8 @@ export function activateWindow(ctx) {
             follow(prevBands[2], Math.min(1, eHigh * 1.1), 70, 260),
           ];
           const total = (eLow + eMid * 0.85 + eHigh * 0.7) / 2.55;
+          // 宿主没削平的那半条频谱，才是真跟着音量走的
+          const air = (eMid + eHigh) * 0.5;
           // 副歌增强：拿当前能量和"整首歌的长时均值"比，超得越多越像副歌。
           // 长时均值用 9 秒的双向跟随，所以主歌会把它慢慢拉低、副歌一进来立刻显形。
           chorusAvg = follow(chorusAvg, total, 9000, 9000);
@@ -1508,67 +2263,316 @@ export function activateWindow(ctx) {
             drawGlowField(sb, glowLevel.value);
           }
 
-          let gp = 0;
-          for (const v of sb) if (v > gp) gp = v;
+          // 停了两秒还没有新帧 = 暂停或切歌，下一首重新量尺子，
+          // 免得上一首特别响的歌把整张画面一直压着。
+          const audioIdle = specHist.length
+            ? performance.now() - specHist[specHist.length - 1].t
+            : 0;
+          if (audioIdle > 2000) { specHi = 0; specTop = 0; specLoud = 0; specLoudFast = 0; }
+
+          // 用 90% 分位顶天花板（一根毛刺不会把整排压扁）：抬起来要跟得上，
+          // 落下去每帧只准十万分之五 —— 唱完副歌唱主歌，尺子还停在副歌那里。
+          const sorted = Float32Array.from(sb).sort();
+          // 天花板取「整帧最大值」—— 和壁纸那套 AGC（peak → 0.85）是同一个意思：
+          // 每帧保证有且只有一根柱子真正顶到 100%，其余按比例落后。
+          // 之前取 p95，等于 128 根里固定有 6~7 根一起钉在满格，
+          // 柱顶是一片齐平的盖子，「最高的那根」反而认不出来 —— 整排读着就平均。
+          const pTop = sorted[sorted.length - 1] || 0;
+          const p10 = sorted[(sorted.length * 0.1) | 0] || 0;
+          specHi = !specHi ? pTop
+            : pTop > specHi ? specHi + (pTop - specHi) * 0.12
+              : Math.max(pTop, specHi * RULER_FALL);
+          // 下限必须跟着这一段的「底」走。宿主给的频谱是压缩过的：副歌里最矮的
+          // 那根也在 0.5 以上，如果下限还钉死在 0.06，整排就只用到画面上一小截，
+          // 柱子之间的落差全被摊平 —— 看着就是所有柱子一样高。
+          // 300ms 双向跟随：跟得上换段，又不至于每帧都抽。
+          specLo = !specLo ? p10 : follow(specLo, p10, 300, 300);
+          // 两个夹子：下限不能高过 0.70、也不能离天花板太近（至少留 0.12 的跨度），
+          // 否则一段特别压缩的音频会被放大成满屏噪点；下限也不能低于 SPEC_FLOOR
+          // （宿主的静音底就在那儿，再低就是把底噪当内容）。
+          //
+          // ★ 上限从 0.70 收到 0.20。这是「右边永远是空的」的真正原因：
+          //   p10 跟着宿主的频谱走，实测这一段音乐是 0.48 —— 而 stretch 会把
+          //   低于下限的值直接夹成 0。宿主的 bin 是从 20Hz 到 20kHz 等对数排的，
+          //   最右边十几个 bin（10k~20k）本来就落在 0.27~0.45，全部低于 0.48，
+          //   于是一整片柱子被算术归零，看起来像「右边没有内容」。
+          //   把上限压到 0.20 之后，地板的职责只剩「扣掉静音底噪」，
+          //   不再兼任「砍掉最弱的那一截频谱」。
+          specLo = Math.max(SPEC_FLOOR, Math.min(0.20, specHi - 0.12, specLo));
+          // 这一句有多响。宿主的低频一直贴着上限，拿它算响度没用，只看中高频
+          // （宿主没有削平的那一半）。分母是整首歌的峰值，同样只慢落，
+          // 所以一个乐句之内它是定值 —— 强弱才分得出来。频带被压得很平，
+          // 副歌和主歌常常只差一两成，所以下面开三次方把它放大。
+          specTop = Math.max(air, specTop * RULER_FALL);
+          const loudNow = Math.min(1, air / Math.max(1e-4, specTop));
+          specLoud = follow(specLoud, loudNow, 180, 420);
+          // —— 柱形闸门走快起音 ——
+          // specLoud 的 180ms 是给波浪当「乐句包络」的：它要表达的是这一句比上一句
+          // 响多少，所以必须慢。但同一根线被柱形拿去当静音门就出问题了：
+          // 50~80ms 的短促音符（鼓、拨弦、齿音）在 180ms 的上升沿里连一半都走不到，
+          // 等它抬起来声音已经过去了 —— 屏幕上是「听见了，但没有谱线」。
+          // B站那条视频讲 DMA 时说「错过短促波形，人耳听到音符但屏幕上看不到谱线」，
+          // 在我们这里不是采样率的问题，就是这道闸门太慢。
+          //
+          // 30ms 比一帧（34ms）还短，瞬态当帧就能上来；释放仍然 420ms，
+          // 安静段不会被抽走、不会跟着每个音符闪一下。
+          specLoudFast = follow(specLoudFast, loudNow, 30, 420);
+          const power = Math.pow(Math.max(0, Math.min(1, specLoud)), 3);
+          // 静音门：不到本段峰值 15% 就当没声，否则安静段会被拉成满格噪点。
+          // 读 specLoudFast —— 只有柱形用它，波浪走上面的 power。
+          const alive = Math.max(0, Math.min(1, (specLoudFast - 0.15) / 0.25));
           const gain = cfg.value.gain;
-          waves.value = LAYERS.map((layer, li) => buildLayer(sb, layer, li, gp, gain));
+          // 平滑半径：单位是**该层的 bin**，不是采样点。0 = 不滤（原样的毛边）。
+          // 上限 8 是量过的：中/高频层只有 78 个 bin，半径 8（17 个 bin 合成一个）
+          // 已经把整层压成 4~5 个大鼓包，再大就只剩一条起伏很浅的线了。
+          //
+          // 旧存档里没有这一项，所以在**这里**兜到 2，而不是靠 CFG_DEFAULTS ——
+          // 万一哪天默认值被改小，老用户也不至于一夜之间变成一脸毛刺。
+          const wsRaw = Number(cfg.value.waveSmooth);
+          const waveSmoothR = Math.max(0, Math.min(8,
+            Math.round(Number.isFinite(wsRaw) ? wsRaw : 2)));
+          waves.value = LAYERS.map((layer, li) =>
+            buildLayer(sb, layer, li, gain, power, paintDt, waveSmoothR));
+          // 浪尖回声的时间线：回声慢跟随 5/s；浪峰保持 0.105s 后按 1.32/s 下落。
+          // 按频段一直更新（最上层可能换成任意频段，见 waveSlot）；渲染时只在
+          // 最上层用（下层不画，避免每层都拖出残影）。
+          // dt 用真实出帧间隔并夹住，和原版 lerp(..., 1-exp(-dt*5)) 同一个公式。
+          {
+            const rdt = Math.max(0.004, Math.min(0.12, paintDt / 1000));
+            const echoK = 1 - Math.exp(-rdt * 5);
+            for (let li = 0; li < waves.value.length; li++) {
+              const cur = waves.value[li];
+              const echo = waveEcho[li];
+              const crest = waveCrest[li];
+              const hold = waveCrestHold[li];
+              for (let i = 0; i < cur.length; i++) {
+                const v = cur[i];
+                echo[i] += (v - echo[i]) * echoK;
+                if (crest[i] <= v) {
+                  crest[i] = v;
+                  hold[i] = 0.105;
+                } else {
+                  hold[i] -= rdt;
+                  if (hold[i] < 0) crest[i] = Math.max(v, crest[i] - rdt * 1.32);
+                }
+              }
+            }
+          }
 
-          // 侧边光条：低频能量决定亮段高度，拍点决定色相步进
-          const lowBand = waves.value[0] || [];
-          let lowMax = 0;
-          for (const v of lowBand) if (v > lowMax) lowMax = v;
-          beatValue.value = lowMax;
-
-          // —— 律动 —— 
-          // 不检测"鼓点"，改成取整首歌的能量包络：
-          // 低频均值 → 慢速跟随的峰值归一化 → 指数平滑（起音快、回落慢）。
-          // 这样两条光带是平滑地跟着音乐起伏，而不是被一个个鼓点"惊"一下。
-          // 底鼓/贝斯能量：30~250Hz 取 8 点平均（官方插件的 bass 效果）
-          const bass = bassPulse(sb);
-          energyPeak = Math.max(0.2, energyPeak * 0.997, bass * 1.12);
-          const target = Math.max(0, Math.min(1, (bass / energyPeak) * 1.05));
-
-          // 灵敏度映射到包络时间常数：越大跟得越紧
+          // —— 律动 ——
+          // energy 走慢包络（跟人声/钢琴的起伏），punch 走拍点（跟时钟的相位）。
+          // 两个时间尺度分开，光带才不会一直一个亮度、也不会跟着颤音乱闪。
           const sens = Math.max(0, Math.min(100, Number(cfg.value.beamSpeed) || 40)) / 100;
+
+          const bass = bassPulse(sb);
+          // 本段响度的尺子：峰值下限只取一个极小值，任何时候都不做绝对幅度假设，
+          // 宿主的 bins 落在 0~1 还是 0~0.05 都得到同一个 rel。
+          energyPeak = Math.max(1e-4, energyPeak * 0.997, bass * 1.12);
+          // 相对静音门：不足本段峰值的 6% 就当没声，免得静音段被归一化抬满
+          const rel = bass / energyPeak;
+          const gate = Math.max(0, Math.min(1, (rel - 0.06) / 0.14));
+          const target = Math.max(0, Math.min(1, rel * 1.05)) * gate;
+          // 灵敏度映射到包络时间常数：越大跟得越紧
           energy = follow(energy, target, 26 - sens * 10, 120 - sens * 75);
           beamEnergy.value = energy;
 
-          // 冲击包络：能量的上升速率。鼓点砸下来时能量陡升 → punch 冲顶，
-          // 之后按 0.86/帧落回。这是"重"的来源：亮度瞬间打满，再慢慢退。
-          const rise = energy - prevEnergy;
+          // 拍点：时钟锁上了就按相位给，拍头满亮、拍内线性衰减（和壁纸同一套手感）；
+          // 没锁上（开头几秒、念白、静音）才退回低频的上升速率，所以刚播放就有反应。
+          // 相位要减掉频谱的延迟补偿 —— 画面往后挪了多少，闪光就得跟着挪多少。
+          const ph = beatPhase(time - Math.max(0, Math.min(600, Number(cfg.value.specDelay) || 0)));
+          if (ph >= 0) {
+            punchEnv = Math.max(0, 1 - ph * 2.4);
+          } else {
+            const rise = energy - prevEnergy;
+            punchEnv = Math.max(punchEnv * 0.9, Math.min(1, rise * 14));
+          }
           prevEnergy = energy;
-          punchEnv = Math.max(punchEnv * 0.9, Math.min(1, rise * 14));
-          beamPunch.value = punchEnv;
+          // 律动强度：0 = 画面只看响度，鼓点不再额外加亮；越大拍点跳得越狠
+          const beatDepth = Math.max(0, Math.min(2.5, Number(cfg.value.punch ?? 100) / 100));
+          beamPunch.value = Math.min(1, punchEnv * beatDepth);
+          // 星翼用画布画（几十根贝塞尔 + 辉光，走 SVG 就是每帧重建几百个节点），
+          // 放在这里而不是渲染函数里：渲染函数每秒会被调很多次，重绘会翻倍。
+          drawSideWings(paintDt);
 
           // 色相缓慢滚动，越响转得越快
           const hueRate = Math.max(0, Math.min(180, Number(cfg.value.sideHue) || 60)) / 180;
           hueValue.value = (hueValue.value + (0.2 + energy * 0.9) * hueRate) % 360;
 
-          // 柱形：每根柱子独立包络，动态范围大
-          // 圆环也走这一路 —— 它读的就是 bars.value，走波浪那支 bars 会一直是 0
-          if (cfg.value.spectrumStyle === 'bars' || cfg.value.spectrumStyle === 'ring') {
-            // 乘 1.16 留出余量：否则最响的那根永远顶在上限，一片削平
-            barPeak = Math.max(0.22, barPeak * 0.998, gp * 1.15);
-            // 同波浪：>1 用幂曲线拉开对比，避免整体乘到天花板被削平
-            const gs = Math.max(0.06, Math.min(2, (Number(gain) || 100) / 100));
-            const amp = Math.min(1, Math.pow(gs, 0.65));
-            const kcurve = Math.min(2.2, Math.max(0.45, 1 + (gs - 1) * 0.9));
-            const avg3 = i => {
-              const a = sb[i - 1] === undefined ? sb[i] : sb[i - 1];
-              const c = sb[i + 1] === undefined ? sb[i] : sb[i + 1];
-              return (a + sb[i] * 2 + c) / 4;
-            };
-            const idxs = ensureBarMap(sb);
-            const rawVals = idxs.map(src => toDb(Math.min(1, avg3(src) / barPeak), 0.72));
+          // —— 柱形和圆环各走各的管线 ——
+          // 两条路的数据形状完全不同，混在一起改就会互相牵连：
+          //   柱形（bars）：这一路为「相对高度读出差异」反复调过，见下面三遍管线；
+          //   圆环（ring）：恢复成改造之前的老算法，见 advanceRing()。
+          // 以后精调波浪/圆环只动它们自己的那条，柱形怎么改都碰不到。
+          // 一根柱子对一个 bin —— 宿主给的 bin 本来就是按对数频率排的
+          // （宿主源码里 `scale: 'log'` 是写死的），一柱对一个，整条宽度才是真实的频率轴。
+          // 注意这是理想，实际两边不等：512 bin / 274 柱时高频段要跳过一部分 bin，
+          // 低频段反过来一个 bin 摊不到一根柱。见 axisPos 那段注释。
+          if (cfg.value.spectrumStyle === 'ring') {
+            let gp = 0;
+            for (const v of sb) if (v > gp) gp = v;
+            advanceRing(sb, gp, cfg.value.gain);
+          } else if (cfg.value.spectrumStyle === 'bars') {
+            const { k } = curveOf(gain);
+            const src = Array.from(sb);
+            const last = Math.max(1, src.length - 1);
+            const prevBars = bars.value;
+            // 真实帧间隔。重力和峰值下落都是「每秒多少」，不能再按帧固定值 ——
+            // 30fps 和 60fps 下按帧减同一个数，手感会差一倍。
+            const bdt = Math.max(0.004, Math.min(0.06, (time - (barsAt || time)) / 1000));
+            barsAt = time;
+            const nextBars = new Array(src.length);
+            const prevShade = barShades.value;
+            const nextShade = new Array(src.length);
+            const env = envFor(src.length);
+            // —— 第一遍：量尺 + 高频补偿，得到每根柱子的「原始占比」xs ——
+            // 高频补偿仍然用指数（宿主的频谱本身就挤在高处，乘法一抬就撞 1.0 削平），
+            // 但指数不能给太狠：pow(x, 0.42) 会把最右 0.27~0.45 整片压成 0.58~0.72，
+            // 宽度只剩 11% —— 右边三分之一的柱子高度几乎一样，这就是「太平均」。
+            // 0.42 抬到 0.55 是折中：右边仍然明显矮（那是要的），但内部还留着比例。
+            const xs = new Array(src.length);
+            for (let i = 0; i < src.length; i++) {
+              const gamma = 1.00 - SPEC_GAMMA_DROP * (i / last);
+              xs[i] = Math.pow(stretch(src[i] || 0, specLo, specHi), gamma);
+            }
+            // —— 第二遍 A：去毛刺 + 窄窗锐化 ——
+            // 3 点中值先吃掉单根孤立尖刺：宿主偶尔会有一根 bin 单独跳起来
+            // （某个窄带噪声），锐化会把它放大成一根孤零零的刺，整排看着就脏。
+            // 中值专治这种毛刺，又不像均值那样把台阶抹圆 —— 台阶正是要的形状。
+            // 然后才是邻域锐化（unsharp）：减掉 [1,1,1]/3 的邻域均值再放大，
+            // 峰更高、谷更深，相邻柱之间的落差才看得见。锐化只动峰那一侧
+            // （SPEC_SHARP_DIP），谷不深挖 —— 挖深了安静段会碎成一条条空隙。
+            const n = src.length;
+            const mid1 = new Array(n);
+            for (let i = 0; i < n; i++) {
+              const a = xs[Math.max(0, i - 1)];
+              const c = xs[Math.min(n - 1, i + 1)];
+              const m = Math.max(Math.min(a, xs[i]), Math.min(Math.max(a, xs[i]), c));
+              const blur = (a + m + c) / 3;
+              const dlt = m - blur;
+              // 这一层不再往 1.0 削平：削平会把几根都超过 1 的柱子拉成同高，
+              // 屏幕顶部就是一条直线 —— 那正是「中段一片平」的来源之一。
+              mid1[i] = Math.max(0, m + SPEC_SHARP * (dlt > 0 ? dlt : dlt * SPEC_SHARP_DIP));
+            }
+            // —— 第二遍 B：宽窗「只抬不压」（±5 bin）——
+            // 详见上面 SPEC_WIDE_R 那段注释。一句话：只抬比基线高的，
+            // 一根都不往下压，所以低频/高频两端原样保留，差异全部长在中段。
+            // 滑动均值用前缀和算，O(n)，每帧多几十次加法。
+            const pre = new Float64Array(n + 1);
+            for (let i = 0; i < n; i++) pre[i + 1] = pre[i] + mid1[i];
+            // 归一化基准：抬升之前的加权最大值 × 余量。
+            // 注意是在【抬升前】算，抬升后算的话分母会跟着峰长高，
+            // 整排被等比缩回去 —— 那正是「两端塌了」的来源。
+            let ref = 0;
+            for (let i = 0; i < n; i++) {
+              const w = mid1[i] * env[i];
+              if (w > ref) ref = w;
+            }
+            ref *= SPEC_LIFT_ROOM;
+            const knee = SPEC_LIFT_KNEE * ref;
+            const kneeSpan = Math.max(1e-4, ref - knee);
+            // —— 增益由「平滑信号」决定，再乘回原始柱高 ——
+            // 直接拿 mid1 和自己比会出事：上一层的 3 点锐化本身就是个高通，
+            // 在平台上会留一道一根一根交替的纹波；宽窗再把它按「比基线高」
+            // 抬一遍，纹波就被二次放大，屏幕上变成一片刺丛（实测相邻差 36px）。
+            // 先做一次很轻的 [1,2,1]/4 再算 ratio，增益就是沿频率缓慢变化的
+            // 一条曲线：它只放大「这一带整体比邻带高多少」，不管单根的高低。
+            // 相邻差回落到 33px，中段极差仍是 61% —— 起伏还在，刺没了。
+            const sm = new Array(n);
+            for (let i = 0; i < n; i++) {
+              const a = mid1[Math.max(0, i - 1)];
+              const c = mid1[Math.min(n - 1, i + 1)];
+              sm[i] = (a + 2 * mid1[i] + c) / 4;
+            }
+            const preS = new Float64Array(n + 1);
+            for (let i = 0; i < n; i++) preS[i + 1] = preS[i] + sm[i];
+            const shape = new Array(n);
+            let top = 0;
+            const wideR = wideRFor(n);
+            for (let i = 0; i < n; i++) {
+              const lo = Math.max(0, i - wideR);
+              const hi = Math.min(n - 1, i + wideR);
+              const wide = (preS[hi + 1] - preS[lo]) / (hi - lo + 1);
+              // 只抬不压：ratio <= 1 时 lift 恒等于 1，这根柱子原样不动。
+              const ratio = wide > 1e-3 ? sm[i] / wide : 1;
+              const lift = ratio > 1 ? Math.pow(ratio, SPEC_LIFT) : 1;
+              // 再乘频谱包络：中频最高、两端压下去。
+              // 乘在这里而不是插进归一化里，是因为它只想改「形状」，
+              // 不想再动一次量尺 —— 放前面会和 specLo/specHi 打架。
+              let v = mid1[i] * lift * env[i];
+              // 软顶：膝点以下原样，以上按指数趋近 ref。
+              if (v > knee) v = knee + kneeSpan * (1 - Math.exp(-(v - knee) / kneeSpan));
+              shape[i] = v;
+              if (v > top) top = v;
+            }
+            // —— 按包络加权之后再归一化一次 ——
+            // 这一步是「整排柱子立起来」的关键。specHi 取的是原始频谱的最大值，
+            // 而那个最大值几乎总在低频（宿主的低频贴着 1.0）；低频乘完包络只剩
+            // 0.40，中频乘完 0.64 —— 于是整排最高的一根也只到画布六成，
+            // 上面空出一大片，读起来就是「矮、平均、起伏挤在下半截」。
+            // 除以「加权后的最大值」之后，最高的那根固定在 HEAD = 0.95，
+            // 只留 5% 的头，其余按比例跟在后面。
+            // 包络的拱形完全保留（每根乘的是不同的 env，再整体缩放而已）。
+            // 原始数据模式不归一化 —— 原样就是原样，最大值 0.9 就画到九成高。
+            const topInv = top > 1e-4 ? 1 / top : 0;
+            // —— 第三遍：柱高弹道 + 亮度配额 + 明暗弹道 ——
+            for (let i = 0; i < src.length; i++) {
+              // 先归一化、再过 S 曲线、再压 5% 的头、最后 overGain：
+              // 满格附近才加速，让最强的柱子冲出 100%（往上那一截是白的）。
+              const target = overGain(contrast(shape[i] * topInv, k) * HEAD * alive);
+              // 柱高弹道：起音瞬时、下落指数。
+              // —— 这里原来有两层「抹平」，是柱子读起来像一条波浪而不是一排柱子的主因：
+              //    1) 左右邻居做 [1,2,1]/4 模糊（CAVA 里那是个可关的风格项，要柱子就该关）：
+              //       相邻 bin 一平均，整条轮廓永远是连续的，再也不会有孤立的尖。
+              //    2) 起音走 40ms 一阶滤波：鼓点永远慢半拍，所有柱子同时慢慢爬，
+              //       自然贴成一条线。现在起音是瞬时到位，只有下落走指数。
+              // 下落不穿过目标值：指数趋近天然满足，不会出现「掉过头再弹回来」的抖动。
+              // 起音现在也走一条极短的指数（BAR_ATTACK_MS）而不是直接赋值 ——
+              // 见上面 BAR_ATTACK_MS 那段：只为吃掉单帧尖刺，不改手感。
+              const prevH = prevBars[i] || 0;
+              nextBars[i] = target >= prevH
+                ? prevH + (target - prevH) * (1 - Math.exp(-bdt * 1000 / BAR_ATTACK_MS))
+                : target + (prevH - target) * Math.exp(-bdt * 1000 / BAR_FALL_MS);
 
-            bars.value = rawVals.map((v, i) =>
-              Math.min(1, Math.pow(trackBar(barTrack, i, v, 0.22), kcurve) * amp));
-            // 峰值帽：立刻跟上新高度，之后每帧固定下落
+              // —— 明暗 ——
+              // 亮度配额：整排只用到 SHADE_CAP(70%)，只有贴着本帧最高点
+              // （相对高度 ≥ SHADE_TOP）的那几根才被放行到 100%。
+              // 用「相对最高点的比例」而不是绝对值，是因为量尺本身就在动：
+              // 绝对值会把「这一帧整体偏矮」读成「整排都该暗」，
+              // 而我们要的是「这一帧里谁最高」—— 那是比值。
+              // 再乘 alive：静音门压下来的时候柱子是矮的，配色也得跟着沉，
+              // 否则会出现「柱子只剩两像素却亮得刺眼」。
+              const rel = Math.min(1, shape[i] * topInv) * alive;
+              // 加成用三次方：只有真正咬住最高点的那一根才吃到那 30%，
+              // 差一点点的柱子仍然压在 70% 以内 —— 「不是最高就最多七成亮」。
+              const over = smoothStep(SHADE_TOP, 1, rel);
+              const cap = SHADE_CAP * Math.pow(rel, SHADE_GAMMA)
+                + (1 - SHADE_CAP) * over * over * over;
+              // 上升有死区：没过 SHADE_DEAD 的变化一律当噪声，原地不动。
+              // 下降不设死区 —— 它本来就慢，而且留着这条通道安静段才沉得下去。
+              const sPrev = prevShade[i] || 0;
+              nextShade[i] = cap > sPrev + SHADE_DEAD
+                ? cap
+                : cap < sPrev
+                  ? cap + (sPrev - cap) * Math.exp(-bdt * 1000 / SHADE_FALL_MS)
+                  : sPrev;
+            }
+            bars.value = nextBars;
+            barShades.value = nextShade;
+            // 峰值帽：到顶后先停 0.5 秒，再渐缓落向柱顶。
+            // 白线的职责是「记住刚才有多高」，所以它必须落后于柱子；
+            // 但落后的那段必须是可读的 —— 停半秒给它分离感，之后用指数趋近
+            // 把它轻轻放下来，越接近柱顶越慢，最后无缝贴住。
             const prevPeaks = barPeaks.value;
-            barPeaks.value = bars.value.map((v, i) => {
-              const prev = (prevPeaks[i] || 0) - 0.011;
-              return Math.max(v, prev, 0);
+            const prevHold = peakHold.value;
+            const nextHold = new Array(nextBars.length);
+            barPeaks.value = nextBars.map((v, i) => {
+              const pk = prevPeaks[i] || 0;
+              if (v >= pk) { nextHold[i] = PEAK_HOLD; return v; }
+              if ((prevHold[i] || 0) > 0) { nextHold[i] = (prevHold[i] || 0) - bdt; return pk; }
+              nextHold[i] = 0;
+              return Math.max(v, v + (pk - v) * Math.exp(-bdt * 1000 / PEAK_FALL_MS));
             });
+            peakHold.value = nextHold;
           }
         }
 
@@ -1775,7 +2779,8 @@ export function activateWindow(ctx) {
             const prevId = snapshot.value && snapshot.value.playback && snapshot.value.playback.trackId;
             const nextId = next && next.playback && next.playback.trackId;
             if (prevId && nextId && prevId !== nextId) {
-              // 换歌：先让旧歌词淡出，再换内容淡入
+              // 换歌：先让旧歌词淡出，再换内容淡入；上一首的 BPM 也一并作废
+              forgetTempo();
               pendingSnapshot = next;
               trackFading.value = true;
               if (trackFadeTimer) clearTimeout(trackFadeTimer);
@@ -1797,25 +2802,83 @@ export function activateWindow(ctx) {
           console.warn('[lyric-stage] nowPlaying 订阅失败', error);
         }
 
-        try {
-          disposeSpectrum = ctx.audio.spectrum.subscribe(SPECTRUM_OPTIONS, frame => {
-            const bins = frame && (frame.bins || (frame.state && frame.state.bins));
-            if (Array.isArray(bins) || ArrayBuffer.isView(bins)) {
-              rawBins = Array.from(bins);
-              // 存一帧快照给延迟补偿用；只留最近 1.6 秒，够覆盖任何喇叭延迟
-              const now = performance.now();
-              specHist.push({ t: now, bins: rawBins });
-              while (specHist.length > 2 && now - specHist[0].t > SPEC_HIST_MS) specHist.shift();
-            }
-            if (frame) {
-              if (Number.isFinite(frame.minFrequency)) frameMin = frame.minFrequency;
-              if (Number.isFinite(frame.maxFrequency)) frameMax = frame.maxFrequency;
-              if (typeof frame.rms === 'number' && frame.rms > 0) rawRms = frame.rms;
-            }
-          });
-        } catch (error) {
-          console.warn('[lyric-stage] 频谱订阅失败', error);
-        }
+        // ── 频谱订阅：bin 数三级降级 ─────────────────────────────────────
+        //
+        // BIN_REQUEST 从 128 提到 512，是为了让柱数（1920px 上 274 根）逼近
+        // 「一根柱一个读数」。但宿主未必认这个数，可能的反应有三种：
+        //   ① subscribe 直接抛错（拒绝这个 binCount）
+        //   ② 收下参数、一帧都不发（内部凑不够 512 点就整条不出声）
+        //   ③ 给回更少的点（这种情况管线全程按 bins.length 自适应，不算失败）
+        // ①② 的后果是整块频谱静默消失——比「柱子有点平台」严重得多，必须兜住。
+        // 512 不行退 256，再不行退 128（128 是上一版跑了很久的值，确定可用）。
+        const BIN_TIERS = [BIN_REQUEST, 256, 128];
+        let binTier = -1;       // 当前尝试到第几级（只用于日志）
+        let binLocked = false;  // 已收到真数据 → 这一级可用，不再降级
+        let binWatchdog = 0;
+
+        const onSpectrum = frame => {
+          if (!frame) return;
+          if (Number.isFinite(frame.minFrequency)) frameMin = frame.minFrequency;
+          if (Number.isFinite(frame.maxFrequency)) frameMax = frame.maxFrequency;
+          const bins = frame.bins || (frame.state && frame.state.bins);
+          if (!Array.isArray(bins) && !ArrayBuffer.isView(bins)) return;
+          if (!bins.length) return;
+          if (!binLocked) {
+            binLocked = true;
+            if (binWatchdog) { clearTimeout(binWatchdog); binWatchdog = 0; }
+            // 只在第一次成功时报一行，方便在控制台确认宿主到底给了多少点。
+            // 实收 < 请求 也没关系（管线自适应），但那说明降级其实没生效、
+            // 是宿主自己压缩的——这种情况下「加 bin」这条收益就不成立。
+            console.info('[lyric-stage] 频谱 binCount 请求 ' + BIN_TIERS[binTier]
+              + ' · 实收 ' + bins.length + ' 点');
+          }
+          rawBins = Array.from(bins);
+          const now = performance.now();
+          // 快照只给延迟补偿用：留最近 1.6 秒，够覆盖任何喇叭/蓝牙延迟
+          specHist.push({ t: now, bins: rawBins });
+          while (specHist.length > 2 && now - specHist[0].t > SPEC_HIST_MS) specHist.shift();
+          beatSense(rawBins, now);
+        };
+
+        const openSpectrum = idx => {
+          if (binLocked || idx >= BIN_TIERS.length) return;
+          binTier = idx;
+          // 上一级若已订阅成功但没数据，先退掉再试下一级：
+          // 两个订阅同时往 rawBins 里写，就是把两条时间线的数据混在一起，
+          // 屏幕上会看到频谱在两种密度之间来回跳。
+          if (disposeSpectrum) {
+            try { disposeSpectrum(); } catch (error) {}
+            disposeSpectrum = null;
+          }
+          try {
+            disposeSpectrum = ctx.audio.spectrum.subscribe(
+              spectrumOpts(BIN_TIERS[idx]), onSpectrum);
+          } catch (error) {
+            console.warn('[lyric-stage] 频谱订阅失败 binCount=' + BIN_TIERS[idx], error);
+            disposeSpectrum = null;
+            openSpectrum(idx + 1);
+            return;
+          }
+          // 看门狗：1.2 秒还没送来任何一帧，就当这一级不出声，降一级。
+          // 1.2s 不是拍的——订阅是异步的，慢一点的首帧（等一次音频 attach）也要给够。
+          //
+          // 但**没有曲目在播时不能判死**：宿主完全可能只在有音频时才推帧，
+          // 插件刚启动、用户还没点播放，这时"没数据"是正常的。若照此降级，
+          // 512 这条改动会在每次冷启动时被无声地抹掉。所以没曲目就重新计时，
+          // 一直等到真有曲目、却仍无帧，才算这一级坏了。
+          const armWatchdog = () => {
+            if (binWatchdog) clearTimeout(binWatchdog);
+            binWatchdog = setTimeout(() => {
+              binWatchdog = 0;
+              if (binLocked) return;
+              if (!snapshot.value) { armWatchdog(); return; }
+              console.warn('[lyric-stage] binCount=' + BIN_TIERS[idx] + ' 有曲目但 1.2s 无数据，降一级');
+              openSpectrum(idx + 1);
+            }, 1200);
+          };
+          armWatchdog();
+        };
+        openSpectrum(0);
 
         // 启动时把上一次运行留下的异常记录清掉：
         // 恢复逻辑只在运行期内生效，重启后内存标记是空的，旧记录会一直挂在设置面板上
@@ -1835,46 +2898,120 @@ export function activateWindow(ctx) {
         if (cfgTimer) clearInterval(cfgTimer);
         window.removeEventListener('resize', measure);
         if (disposeSnapshot) disposeSnapshot();
+        if (binWatchdog) clearTimeout(binWatchdog);
         if (disposeSpectrum) disposeSpectrum();
       });
 
-      // Catmull-Rom 转三次贝塞尔：折线 → 缓坡
-      const wavePath = (values, w, h, base, amp) => {
+      // 折线 → 缓坡。用**单调三次**（Fritsch–Carlson），不是 Catmull-Rom。
+      //
+      // 为什么换：Catmull-Rom 的切向量是 (p2 − p0)/6，只看两边不看中间，
+      // 遇到「低→高→低」的尖峰时切线会被两边的落差带歪，曲线会在峰顶冲出去、
+      // 峰脚陷下去，画面上就是峰旁边平白鼓出一个"假肩"。
+      // 实测过：76px 高的画布上 24 点最多冲 1.5px（4.6% 的采样点），
+      // 加密到 96 点后降到 0.4px（0.6%）—— **在这个尺度上肉眼基本看不出**，
+      // 所以换它的收益不是"消过冲"，而是：
+      //   ① 加密之后段数从 23 变到 159，Catmull 的假肩会逐段累加成"抖动"，
+      //      单调插值在每段内保证不反号，曲线整体更"读得懂"；
+      //   ② 峰值本来就该是峰值 —— 曲线不许在两点之间比两端都高。
+      // 算法：先算每点的差商 m[i]，再用加权调和平均钳到 |t[i]| ≤ 3·min|m|，
+      // 保证每一段的切线不把端点拉出 [min(y1,y2), max(y1,y2)]。
+      // 单调三次的「开曲线」：只画轮廓，不封口。浪尖回声的描边线（主线/回声/
+      // 浪峰/白光）都吃这条路径；填充用的 wavePath 在它外面补上左边和底边。
+      const waveCurveD = (values, w, h, base, amp) => {
         const n = values.length;
-        if (n < 2) return 'M0,' + h + ' L' + w + ',' + h + ' Z';
+        if (n < 2) return 'M0,' + h + ' L' + w + ',' + h;
         const yAt = v => h - (base + Math.max(0, Math.min(1, v)) * amp) * h;
-        const pts = [];
-        for (let i = 0; i < n; i++) {
-          pts.push({ x: (i / (n - 1)) * w, y: yAt(values[i]) });
-        }
-        let d = 'M0,' + h + ' L' + pts[0].x.toFixed(1) + ',' + pts[0].y.toFixed(1);
+        const dx0 = w / (n - 1);
+        // 差商（斜率），按像素算
+        const m = new Array(n - 1);
+        let prevY = yAt(values[0]);
         for (let i = 0; i < n - 1; i++) {
-          const p0 = pts[i - 1] || pts[i];
-          const p1 = pts[i];
-          const p2 = pts[i + 1];
-          const p3 = pts[i + 2] || p2;
-          const c1x = p1.x + (p2.x - p0.x) / 6;
-          const c1y = p1.y + (p2.y - p0.y) / 6;
-          const c2x = p2.x - (p3.x - p1.x) / 6;
-          const c2y = p2.y - (p3.y - p1.y) / 6;
+          const y = yAt(values[i + 1]);
+          m[i] = (y - prevY) / dx0;
+          prevY = y;
+        }
+        // 每点的切线：内部点用相邻差商的加权调和平均，端点直接用单侧差商
+        const t = new Array(n);
+        t[0] = m[0];
+        t[n - 1] = m[n - 2];
+        for (let i = 1; i < n - 1; i++) {
+          const a = m[i - 1], b = m[i];
+          if (a * b <= 0) {
+            // 极值点（含平台）：切线必须为 0，否则曲线会冲过极值再回来
+            t[i] = 0;
+          } else {
+            // 等距横轴时，Fritsch–Carlson 的加权调和平均退化成 2ab/(a+b)：
+            // 两段斜率同号时取"中间"但偏向小的一侧，正是我们要的收敛效果。
+            t[i] = (2 * a * b) / (a + b);
+            // 钳位：一段三次的切线不能超过 3 倍差商，否则仍可能冲出端点区间
+            const lim = 3 * Math.min(Math.abs(a), Math.abs(b));
+            if (Math.abs(t[i]) > lim) t[i] = t[i] > 0 ? lim : -lim;
+          }
+        }
+        let d = 'M0,' + yAt(values[0]).toFixed(1);
+        let y1 = yAt(values[0]);
+        for (let i = 0; i < n - 1; i++) {
+          const y2 = yAt(values[i + 1]);
+          const c1x = i * dx0 + dx0 / 3;
+          const c1y = y1 + (t[i] * dx0) / 3;
+          const c2x = (i + 1) * dx0 - dx0 / 3;
+          const c2y = y2 - (t[i + 1] * dx0) / 3;
           d += ' C' + c1x.toFixed(1) + ',' + c1y.toFixed(1) +
             ' ' + c2x.toFixed(1) + ',' + c2y.toFixed(1) +
-            ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1);
+            ' ' + ((i + 1) * dx0).toFixed(1) + ',' + y2.toFixed(1);
+          y1 = y2;
         }
-        d += ' L' + w + ',' + h + ' Z';
         return d;
       };
 
-      // 感知映射：线性振幅 → 近似 dB 刻度，再与线性值混合。
-      // 依据 audioMotion-analyzer 的默认做法（-85 ~ -25 dB 量程）：
-      // 线性振幅下中低电平会全挤在底部，换 dB 才能拉开层次。
-      const DB_FLOOR = 0.0006; // 约 -64 dB（线幅 0.01 的安静频点也能看到）
-      const toDb = (x, mix) => {
-        const t = Math.max(0, Math.min(1, x));
-        if (t <= DB_FLOOR) return 0;
-        const db = Math.log(t / DB_FLOOR) / Math.log(1 / DB_FLOOR);
-        const m = mix === undefined ? 0.72 : mix;
-        return Math.min(1, db * m + t * (1 - m));
+      // 把开曲线封成「曲线以下到画布底」的填充区域（默认波浪的每一层都是这个）。
+      const wavePath = (values, w, h, base, amp) => {
+        const n = values.length;
+        if (n < 2) return 'M0,' + h + ' L' + w + ',' + h + ' Z';
+        return 'M0,' + h + ' L' + waveCurveD(values, w, h, base, amp).slice(1) +
+          ' L' + w + ',' + h + ' Z';
+      };
+
+      // —— 浪尖回声（waveStyle='ripple'，照搬 spectrum-strip.html 的 RIPPLE）——
+      //
+      // 原版的几条线不是直接拿采样点画的：
+      //   ① 先按屏幕横轴做三角核低通：主浪/浪峰 ±3/105 屏宽、回声 ±5/105；
+      //   ② 回声 = 慢跟随（5/s）的旧轮廓 × 0.72；浪峰 = 保持后回落的峰值；
+      //   ③ 找「浪尖」：p[i] − 0.48·(p[i−k]+p[i+k]) 最大的点（k≈8/160 屏宽），
+      //      白光渐变只在这个点附近 ±13% 屏宽内亮起来。
+      // 这里按同样的屏幕宽度比例换到每条曲线自己的点数上（94/78/78 点）。
+      const rippleSmooth = (arr, span) => {
+        const n = arr.length;
+        if (n < 3) return arr;
+        const rad = Math.max(0, Math.round((span * (n - 1)) / 105));
+        if (rad <= 0) return arr;
+        const out = new Array(n);
+        let wsum = rad + 1;
+        for (let k = 1; k <= rad; k++) wsum += 2 * (rad + 1 - k);
+        for (let i = 0; i < n; i++) {
+          let s = arr[i] * (rad + 1);
+          for (let k = 1; k <= rad; k++) {
+            const w = rad + 1 - k;
+            s += (arr[Math.max(0, i - k)] + arr[Math.min(n - 1, i + k)]) * w;
+          }
+          out[i] = s / wsum;
+        }
+        return out;
+      };
+      const ripplePivot = arr => {
+        const n = arr.length;
+        const k = Math.max(1, Math.round((8 / 160) * (n - 1)));
+        if (n <= k * 2 + 1) return 0.5;
+        let best = -Infinity;
+        let at = (n - 1) / 2;
+        for (let i = k; i < n - k; i++) {
+          const sc = arr[i] - 0.48 * (arr[i - k] + arr[i + k]);
+          if (sc > best) {
+            best = sc;
+            at = i;
+          }
+        }
+        return Math.max(0, Math.min(1, at / n));
       };
 
       // 逐字时间轴：characters[].startTime / endTime 是毫秒
@@ -2006,8 +3143,26 @@ export function activateWindow(ctx) {
         const l = Math.round(Math.max(0.45, Math.min(0.94, hsl[2] + 0.1 + (Number(lift) || 0))) * 100);
         return 'hsla(' + h.toFixed(0) + ',' + s + '%,' + l + '%,' + alpha + ')';
       };
-      const hueColor = (dh, alpha, lift) => hueShift(accent(), dh, alpha, lift);
-
+      // 浪尖回声的「单色渐变」三段色：从基色推相近色（左偏冷略深 → 原色 → 右偏暖略亮），
+      // 照原版 RIPPLE 的 a/b/c 走法（#8273ff → #e18aff → #ff96ae）。
+      // 低饱和的封面/自定义色靠偏色相看不出来，就把明度差拉大一点补上。
+      const waveAnalogPalette = base => {
+        const rgb = parseColor(base) || [139, 124, 246];
+        const hsl = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+        const s = Math.max(0.34, Math.min(1, hsl[1]));
+        const boost = hsl[1] < 0.24 ? 2 : 1;
+        const at = (dh, dl) => {
+          const hdeg = ((((hsl[0] + dh) % 360) + 360) % 360);
+          const ll = Math.max(0.2, Math.min(0.9, hsl[2] + dl * boost));
+          const a = s * Math.min(ll, 1 - ll);
+          const f = n => {
+            const k = (n + hdeg / 30) % 12;
+            return ll - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          return 'rgb(' + [f(0), f(8), f(4)].map(v => Math.round(v * 255)).join(',') + ')';
+        };
+        return [at(-36, -0.04), base, at(42, 0.06)];
+      };
       const ghostAt = alpha => (isDark()
         ? 'rgba(255,255,255,' + alpha.toFixed(3) + ')'
         : 'rgba(20,19,24,' + alpha.toFixed(3) + ')');
@@ -2215,7 +3370,6 @@ export function activateWindow(ctx) {
       };
 
       // 控制条拖动：编辑模式下按住即可移动，坐标按窗口百分比存
-      let ctrlSaveTimer = 0;
       let ctrlDragging = false;
       const startCtrlDrag = event => {
         if (!cfg.value.ctrlEdit) return;
@@ -4039,14 +5193,17 @@ export function activateWindow(ctx) {
         // 根数由周长定
         let count = Math.round((Math.PI * 2 * (r0 + maxLen / 2)) / (barW + gapPx));
         count = Math.max(24, Math.min(360, count));
-        const srcN = Math.max(1, bars.value.length);
+        // 读 ringBars 而不是 bars：两条管线已经分开，圆环这套是调好的样子，
+        // 不能被柱形的后续调整带偏。
+        const srcN = Math.max(1, ringBars.value.length);
         const sample = u => {
-          if (srcN <= 1) return bars.value[0] || 0;
-          const pos = u * (srcN - 1);
+          if (srcN <= 1) return ringBars.value[0] || 0;
+          // 频率轴是共用的基础映射，圆环跟着柱形一起收到 16k。
+          const pos = axisPos(u) * (srcN - 1);
           const i0 = Math.floor(pos);
           const i1 = Math.min(srcN - 1, i0 + 1);
           const f = pos - i0;
-          return (bars.value[i0] || 0) * (1 - f) + (bars.value[i1] || 0) * f;
+          return (ringBars.value[i0] || 0) * (1 - f) + (ringBars.value[i1] || 0) * f;
         };
         // 配色跟底部柱形共用同一套字段，不另立一套：
         //  - 单色：柱形是「从下到上」一条渐变（根部 accent 半透明 → 柱顶偏白），
@@ -4136,43 +5293,119 @@ export function activateWindow(ctx) {
       };
 
       // 底部频谱：柱形 / 波浪
+      // 频谱镜像要贴在**窗口上沿**，可它得用频谱那套几何（ch / W / 三条 path），
+      // 那些只有 spectrumBlock 里算得出来。所以它在那边构造好塞进这个槽，
+      // renderInner 再把槽里的 vnode 当背景层插到根节点上 —— 一处算，两处用。
+      let specMirrorSlot = null;
+
       const spectrumBlock = () => {
         const c = cfg.value;
+        // 先清空：频谱关掉 / 圆环模式时不能把上一帧的镜像留在画面上
+        specMirrorSlot = null;
         const mh = Math.max(0, Math.min(260, Math.round((size.value.h * (c.spectrumHeight || 12)) / 100)));
         // 圆环那一路不占底部这条：它绕着左边的圆画，见 ringSpectrumBlock
         if (c.spectrumStyle === 'off' || c.spectrumStyle === 'ring' || mh <= 10) return null;
 
+        // 过冲：柱子到顶（mh）之后还能继续往上长，最多长到 SPEC_OVER 倍。
+        // 关键在于「mh 仍然是 100%」——柱高、渐变都还按 mh 算，
+        // 只是把画布的底边从 mh 挪到 ch，多出来的那一截留给冲出去的柱子。
+        // 渐变特意只铺满下面 mh 那一段（y1 = ch - mh），
+        // 超出 mh 的部分会撞在渐变的第一个色标上，也就是纯白 ——
+        // 冲出去的那一截自然是白的，不需要额外画。
+        //
+        // **但波浪用不到这一截。** 波浪的值被 Math.min(1, …) 夹死在 100%
+        // （它该冲的地方在时间轴上，不在空间上），所以 1.28 倍的画布是白给的：
+        // 波浪的基线画在 y = mh，画布却有 ch = 1.28mh 高，底下就空出 0.28mh。
+        // 视觉上就是「波浪离进度条老远」——柱子没这个缝，因为它从 ch 往上长。
+        // 所以画布高度按样式分开取。
         const W = Math.round(size.value.w);
         const useBars = c.spectrumStyle === 'bars';
+        const ch = useBars ? mh * SPEC_OVER : mh;
         const layerCount = Math.max(1, Math.min(LAYERS.length, Number(c.layers) || LAYERS.length));
-        const activeLayers = LAYERS.slice(0, layerCount);
-        // 1/3 层已对调回来：低频回到最高最虚（画在最底），高频回到最低最实（压在最前）
-        const paintQueue = activeLayers.map((layer, li) => ({ layer, li }));
-        // 柱宽固定 + 间距固定 → 数量由宽度决定：越细柱子越多
-        const barW = Math.max(1, Math.min(10, Number(c.barWidth) || 2));
-        const gapPx = Math.max(1, Math.min(20, Number(c.barGap) || 5));
-        const count = Math.max(12, Math.min(400, Math.floor(W / (barW + gapPx))));
-        const slot = W / count;
-        const srcN = Math.max(1, bars.value.length);
-        const sampleBar = i => {
-          if (srcN <= 1) return bars.value[0] || 0;
-          const pos = (i / Math.max(1, count - 1)) * (srcN - 1);
-          const i0 = Math.floor(pos);
-          const i1 = Math.min(srcN - 1, i0 + 1);
-          const f = pos - i0;
-          return (bars.value[i0] || 0) * (1 - f) + (bars.value[i1] || 0) * f;
-        };
 
-        const samplePeak = i => {
-          const pk = barPeaks.value;
-          if (!pk.length) return 0;
-          if (pk.length <= 1) return pk[0] || 0;
-          const pos = (i / Math.max(1, count - 1)) * (pk.length - 1);
+        // ---- 哪个频段画在哪一层（waveSlot，1.25.37）----
+        // waveSlot 是「从最底到最上」的字符串：位置 = 槽位，数字 = 频段
+        // （0=低 1=中 2=高），默认 '012' 正好是「底=低、中=中、顶=高」。
+        // 槽位决定这一层怎么画：LAYER_STYLE 的 base/amp + 按槽位存的不透明/模糊
+        // （waveOpa0/1/2、waveBlur0/1/2 的下标就是槽位）。频段决定这一层画哪条
+        // 曲线（waves.value[band]）；彩虹模式的颜色也跟着频段，不跟槽位。
+        // 只按槽位升序画（最底层 → 最上层），最上层拿 stageWaveFront 渐变。
+        const bandN = Math.min(LAYERS.length, layerCount);
+        const slotOrder = (() => {
+          const raw = String(c.waveSlot || '012');
+          const seen = [];
+          for (const ch of raw) {
+            const v = Number(ch);
+            if (Number.isInteger(v) && v >= 0 && v < bandN && seen.indexOf(v) < 0) seen.push(v);
+          }
+          // 3 层改 2 层时 '012' 截成 [0,1]（老画面的低频+中频）；缺的槽位按 0/1/2 顺序补齐，
+          // 坏字符串也至少能画出东西，而不是整条波浪消失
+          const out = seen.slice(0, layerCount);
+          for (let b = 0; b < bandN && out.length < layerCount; b++) {
+            if (out.indexOf(b) < 0) out.push(b);
+          }
+          return out;
+        })();
+        const paintQueue = slotOrder.map((band, slot) => {
+          const look = LAYER_STYLE[Math.min(slot, LAYER_STYLE.length - 1)];
+          // 老存档里没有 waveOpa*/waveBlur*，读出来是 undefined —— 这里必须兜到
+          // 该槽位的默认值，不能兜到 0/100，否则升级后一层会突然全黑或全透。
+          // 默认映射 '012' 下槽位与频段同号，老存档存的 13/26/100 和 9/0/0 不变。
+          const o = Number(c['waveOpa' + slot]);
+          const bl = Number(c['waveBlur' + slot]);
+          return {
+            band,
+            slot,
+            look,
+            opa: Number.isFinite(o) ? Math.max(0, Math.min(100, o)) / 100 : Number(look.opacity),
+            blur: Number.isFinite(bl) ? Math.max(0, Math.min(24, bl)) : (parseFloat(look.blur) || 0),
+          };
+        });
+        // 柱宽固定 + 间距固定 → 数量由宽度决定：越细柱子越多
+        let barW = Math.max(1, Math.min(10, Number(c.barWidth) || 2));
+        let gapPx = Math.max(1, Math.min(20, Number(c.barGap) || 5));
+        let count = Math.floor(W / (barW + gapPx));
+        // 但根数不能无限多：一个 bin 被摊成好几根同高柱子，读起来就是平台 + 波形。
+        // 超了就把「柱宽 : 间距」这个**比例**整体放大，而不是只改其中一个 ——
+        // 这个比例是眼睛调过的，单改一个会把那种疏密感弄没。
+        if (count > SPEC_BARS_MAX) {
+          const k = W / SPEC_BARS_MAX / (barW + gapPx);
+          barW = Math.max(1, Math.round(barW * k));
+          gapPx = Math.max(1, Math.round(gapPx * k));
+          // 取整会把 count 顶到 160 以上（3440px 上 15+6 只能排 163 根），
+          // 而 160 是按「相邻同高率」定的拐点，多出来这几根就白算了。硬压回去。
+          count = Math.min(SPEC_BARS_MAX, Math.floor(W / (barW + gapPx)));
+        }
+        count = Math.max(12, Math.min(SPEC_BARS_MAX, count));
+        const slot = W / count;
+        // 三张表都用同一套「屏幕位置 → bin」的采样：柱高、峰值帽、明暗。
+        //
+        // 柱高**不插值**，取最近的 bin。这条规矩是 bin 比柱少的时候定的：
+        // 当时 1920px 有 274 根柱、宿主只给 128 个 bin，线性插值等于把一个 bin
+        // 摊成两根半，相邻两根永远只差半个 bin —— 实测相邻柱差只有 10px
+        // （柱区 238px），整条轮廓看起来就是平滑波浪，而不是一排柱子。
+        // 改成最近 bin 后，一个 bin 的值占满自己那一格，台阶落在 bin 边界上，
+        // 落差回到一个完整的 bin（约 20px），读起来才是「柱」。
+        //
+        // 现在是 bin 比柱多（512 bin / 274 柱），情况反过来了：一根柱跳过约
+        // 0.47 个 bin，相邻柱读到的是**不同**的 bin，本来就该不同高。
+        // 规矩仍然不变 —— 一根柱 = 一个真实读数。要是这时候改回插值，
+        // 等于凭空造出中间值去填那 0.47 个 bin，又回到"平滑波浪"。
+        //
+        // 明暗仍然线性插值 —— 它只有 36 档，逐根取整会在两根柱子之间露出档位的直角。
+        const sampleOf = (arr, i, near) => {
+          const n = arr.length;
+          if (n <= 1) return arr[0] || 0;
+          const pos = axisPos(i / Math.max(1, count - 1)) * (n - 1);
+          if (near) return arr[Math.round(pos)] || 0;
           const i0 = Math.floor(pos);
-          const i1 = Math.min(pk.length - 1, i0 + 1);
+          const i1 = Math.min(n - 1, i0 + 1);
           const f = pos - i0;
-          return (pk[i0] || 0) * (1 - f) + (pk[i1] || 0) * f;
+          return (arr[i0] || 0) * (1 - f) + (arr[i1] || 0) * f;
         };
+        const sampleBar = i => sampleOf(bars.value, i, true);
+        const samplePeak = i => sampleOf(barPeaks.value, i, true);
+        const sampleShade = i => sampleOf(barShades.value, i, false);
 
         const rainbow = c.spectrumColorMode === 'rainbow';
         // 横向色相渐变：低频偏暖，高频偏冷
@@ -4180,14 +5413,18 @@ export function activateWindow(ctx) {
         const specLow = cfg.value.specLowColor || '#ff5f4d';
         const specMid = cfg.value.specMidColor || '#ffc14d';
         const specHigh = cfg.value.specHighColor || '#43e0c0';
-        // 波浪：按层索引在低/中/高三色间取色（2 层时退化为低→高）
-        const layerColor = li => {
+        // 波浪：按频段索引在低/中/高三色间取色（颜色跟着频段，不跟槽位）
+        const layerColor = band => {
           const span = Math.max(1, LAYERS.length - 1);
-          const t = li / span;
+          const t = band / span;
           if (t <= 0.5) return mixColor(specLow, specMid, t * 2);
           return mixColor(specMid, specHigh, (t - 0.5) * 2);
         };
-        const rainbowDef = id =>
+        // 彩虹模式的色相是按横轴铺的（低频→高频），明暗是另一条轴。
+        // 所以每档要自己一条横向渐变：色相映射不变，整条压暗到这一档的亮度。
+        // 早前彩虹模式只有一条共用渐变，柱子无论高低都是同一个颜色，
+        // 「明暗对比」在彩虹模式下等于完全没有。
+        const rainbowDef = (id, dim) =>
           h('linearGradient', {
             id,
             gradientUnits: 'userSpaceOnUse',
@@ -4196,78 +5433,128 @@ export function activateWindow(ctx) {
             x2: W,
             y2: '0',
           }, [
-            h('stop', { offset: '0', 'stop-color': specLow }),
-            h('stop', { offset: '0.5', 'stop-color': specMid }),
-            h('stop', { offset: '1', 'stop-color': specHigh }),
+            h('stop', { offset: '0', 'stop-color': dim ? mixColor(specLow, '#000000', dim) : specLow }),
+            h('stop', { offset: '0.5', 'stop-color': dim ? mixColor(specMid, '#000000', dim) : specMid }),
+            h('stop', { offset: '1', 'stop-color': dim ? mixColor(specHigh, '#000000', dim) : specHigh }),
           ]);
 
-        // —— 柱形合成单条 path ——
+        // —— 整根柱子的明暗 ——
+        // 每档一个颜色。关键：这不是柱内渐变。每根柱子拿到的是属于自己那一档的
+        // 整块颜色，所以矮柱整体暗、高柱整体亮，强弱才在一眼之间读得出来。
+        // 档内那点纵向衰减（顶亮底暗）幅度给得很小，只负责圆柱的体积感。
+        //
+        // 色阶是**三段**，不是一条线插到底：
+        //   ① 最暗 → ② accent 原色 → ③ 纯白
+        // 之前是「accent 压黑 50%」直接插到「accent 加白 88%」，整条线都在往白里退，
+        // 中段就已经是发白的 accent —— 眼睛读到的不是「这个颜色在变亮」，
+        // 而是「整排都在褪色」。把原色钉在 52% 那一档之后，中段恢复成原来的颜色，
+        // 往白只在最高那一小段发生，白才是「最高」的专属信号。
+        const lstarOf = color => {
+          const rgb = parseColor(color) || [255, 255, 255];
+          const lin = c => {
+            const x = c / 255;
+            return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+          };
+          const y = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+          return y > 0.008856 ? 116 * Math.cbrt(y) - 16 : 903.3 * y;
+        };
+        // accent 本身接近白（L* > 84）时，「往白走」没有空间 ——
+        // 硬加白只会让整排糊成一片，等于把最高那根藏起来。
+        // 这种情况下整条色阶下移：最亮那档就是 accent 原色，靠「压暗」表达强弱。
+        const paleAccent = lstarOf(accent()) > 84;
+        const shadeLow = paleAccent
+          ? mixColor(accent(), '#000000', 0.74)
+          : mixColor(accent(), '#000000', 0.52);
+        const shadeMid = paleAccent
+          ? mixColor(accent(), '#000000', 0.30)
+          : accent();
+        const shadeHigh = paleAccent ? accent() : '#ffffff';
+        // 原色钉在 52%：这个位置大致是配额的中值，所以大多数柱子落在原色附近，
+        // 「原色」成为整排的主调，白只出现在最高那一两根上。
+        const shadeInk = k => {
+          const t = k / (SHADE_N - 1);
+          return t <= 0.52
+            ? mixColor(shadeLow, shadeMid, t / 0.52)
+            : mixColor(shadeMid, shadeHigh, (t - 0.52) / 0.48);
+        };
+        // 底边往 shadeLow 收 42%：柱子下缘才不会是一条硬切边，
+        // 但又不至于像之前的竖渐变那样把整根柱子拉成一条色阶。
+        const shadeBot = k => mixColor(shadeInk(k), shadeLow, 0.42);
+        const shadeId = k => (rainbow ? 'stageRain' : 'stageBar') + k;
+        const fillOf = k => 'url(#' + shadeId(k) + ')';
+        // 彩虹模式没法用「一个颜色」表达一整档（色相要按横轴铺），
+        // 于是同一条亮度阶梯换个写法：把共用色向黑压 dim。
+        const shadeDim = k => (1 - Math.pow(k / (SHADE_N - 1), 0.85)) * 0.62;
+
+        // —— 柱形合成 path ——
         // 原来每根柱子一个 <rect>，倒影还会把整串再建一遍：1080p 全宽有 274 根,
         // 加峰值帽再乘 2，单帧能到 1300 多个节点 —— 实测占了整棵树 80% 的开销。
-        // 合成一条 path 之后整块只剩 2 个节点（柱子 + 峰值帽），几何完全等价。
+        // 合成 path 之后整块只剩「档数 + 1」个节点，几何完全等价。
         // 只在柱子细的时候合成：柱宽 ≥5px 时 rx 圆角肉眼可见，那时柱子数也少
         // （W/(5+gap) 通常不到 300），继续用 <rect> 反而更保真。
         const flat = useBars && barW < 5;
+
         // path 串只算一次，倒影和主图共用（vnode 不能共用，字符串可以）
-        let barD = '';
         let peakD = '';
+        const barDs = new Array(SHADE_N).fill('');
         if (flat) {
           const bwS = barW.toFixed(1);
           const bwN = (-barW).toFixed(1);
-          const segs = [];
+          const segs = Array.from({ length: SHADE_N }, () => []);
           const pkSegs = [];
           for (let i = 0; i < count; i += 1) {
             const x = (i * slot + (slot - barW) / 2).toFixed(1);
-            const v = Math.max(0, Math.min(1, sampleBar(i)));
+            const v = Math.max(0, Math.min(SPEC_OVER, sampleBar(i)));
             const bh = Math.max(1.5, v * (mh - 3));
-            // 先取整再算高：分别 toFixed 会让 y 和 h 各自舍入，底边对不齐 mh，
+            // 先取整再算高：分别 toFixed 会让 y 和 h 各自舍入，底边对不齐 ch，
             // 屏幕上就是一条随帧闪的接缝
-            const yTop = Math.round((mh - bh) * 10) / 10;
-            const hh = Math.round((mh - yTop) * 10) / 10;
-            segs.push('M' + x + ',' + yTop.toFixed(1) +
+            const yTop = Math.round((ch - bh) * 10) / 10;
+            const hh = Math.round((ch - yTop) * 10) / 10;
+            segs[shadeIndex(sampleShade(i))].push('M' + x + ',' + yTop.toFixed(1) +
               'h' + bwS + 'v' + hh.toFixed(1) + 'h' + bwN + 'Z');
             if (cfg.value.peakCap) {
-              const pk = Math.max(0, Math.min(1, samplePeak(i)));
+              const pk = Math.max(0, Math.min(SPEC_OVER, samplePeak(i)));
               if (pk >= 0.03) {
-                const y = Math.max(0, Math.round((mh - pk * (mh - 3) - 2) * 10) / 10);
+                const y = Math.max(0, Math.round((ch - pk * (mh - 3) - 2) * 10) / 10);
                 pkSegs.push('M' + x + ',' + y.toFixed(1) + 'h' + bwS + 'v1.5h' + bwN + 'Z');
               }
             }
           }
-          barD = segs.join('');
+          for (let k = 0; k < SHADE_N; k += 1) barDs[k] = segs[k].join('');
           peakD = pkSegs.join('');
         }
-        const barFill = rainbow ? 'url(#stageBarX)' : 'url(#stageBar)';
         // vnode 必须每次新建：同一棵树上两个位置共用一个 vnode 实例，
         // patch 时 el 会被前一处占掉，倒影那层就会错位或直接不显示。
         const barNodes = () => (flat
-          ? [h('path', { key: 'barsPath', d: barD, fill: barFill })]
+          ? barDs.map((d, k) => (d ? h('path', { key: 'bars' + k, d, fill: fillOf(k) }) : null))
+            .filter(Boolean)
           : Array.from({ length: count }, (_, i) => {
-            const v = Math.max(0, Math.min(1, sampleBar(i)));
+            const v = Math.max(0, Math.min(SPEC_OVER, sampleBar(i)));
             const bh = Math.max(1.5, v * (mh - 3));
             return h('rect', {
               key: 'b' + i,
               x: (i * slot + (slot - barW) / 2).toFixed(1),
-              y: (mh - bh).toFixed(1),
+              y: (ch - bh).toFixed(1),
               width: barW.toFixed(1),
               height: bh.toFixed(1),
               rx: Math.min(2, barW / 3).toFixed(1),
-              fill: barFill,
+              fill: fillOf(shadeIndex(sampleShade(i))),
             });
           }));
         // 峰值帽：柱顶一条细白线，缓慢下落。合成后逐柱透明度没了，
-        // 但「下落」本来主要是位置在动，统一给 0.62 看不出差别。
+        // 但「下落」本来主要是位置在动，统一给 0.78 看不出差别。
+        // （柱子现在能亮到近白，白线太淡的话贴在柱顶就消失了，所以从 0.62 提到 0.78。）
         const peakNodes = () => {
           if (!cfg.value.peakCap) return [];
           if (flat) {
             return peakD
-              ? [h('path', { key: 'peaksPath', d: peakD, fill: '#ffffff', opacity: '0.62' })]
+              ? [h('path', { key: 'peaksPath', d: peakD, fill: '#ffffff', opacity: '0.78' })]
               : [];
           }
           return [h('g', { key: 'peaks' }, Array.from({ length: count }, (_, i) => {
-            const pk = Math.max(0, Math.min(1, samplePeak(i)));
+            const pk = Math.max(0, Math.min(SPEC_OVER, samplePeak(i)));
             if (pk < 0.03) return null;
-            const y = Math.max(0, mh - pk * (mh - 3) - 2);
+            const y = Math.max(0, ch - pk * (mh - 3) - 2);
             return h('rect', {
               key: 'p' + i,
               x: (i * slot + (slot - barW) / 2).toFixed(1),
@@ -4281,43 +5568,214 @@ export function activateWindow(ctx) {
           }))];
         };
 
-        const buildChildren = () => (useBars
-          ? [
-            h('defs', null, [
-              h('linearGradient', { id: 'stageBar', x1: '0', y1: '0', x2: '0', y2: '1' }, [
-                h('stop', { offset: '0', 'stop-color': mixWhite(accent(), 0.62), 'stop-opacity': '1' }),
-                h('stop', { offset: '1', 'stop-color': accent(), 'stop-opacity': '0.5' }),
+        const buildChildren = () => {
+          if (useBars) {
+            return [
+              h('defs', null, [
+                // 每档一条渐变，坐标是默认的 objectBoundingBox（相对这根柱子自己的
+                // 包围盒），所以每条只负责「顶 → 底」那一点体积感，不承担明暗。
+                // 明暗已经写进 stop-color 了：跑遍整套才等于从最暗到最亮。
+                // 之前那版是一条 userSpaceOnUse 贯穿全高的竖渐变，只能让柱顶的
+                // 颜色随高度变 —— 柱身全一样，于是整排读成「等亮度的条纹」。
+                ...Array.from({ length: SHADE_N }, (_, k) => (rainbow
+                  ? rainbowDef(shadeId(k), shadeDim(k))
+                  : h('linearGradient', {
+                    id: shadeId(k),
+                    x1: '0', y1: '0', x2: '0', y2: '1',
+                  }, [
+                    h('stop', { offset: '0', 'stop-color': shadeInk(k), 'stop-opacity': '1' }),
+                    h('stop', { offset: '1', 'stop-color': shadeBot(k), 'stop-opacity': '1' }),
+                  ]))),
               ]),
-              rainbow ? rainbowDef('stageBarX') : null,
-            ]),
-            ...barNodes(),
-            ...peakNodes(),
-          ]
-          : [
-            h('defs', null, [
-              h('linearGradient', { id: 'stageWaveFront', x1: '0', y1: '0', x2: '0', y2: '1' }, [
-                h('stop', { offset: '0', 'stop-color': accent(), 'stop-opacity': '0.98' }),
-                h('stop', { offset: '1', 'stop-color': accent(), 'stop-opacity': '0.42' }),
+              ...barNodes(),
+              ...peakNodes(),
+            ];
+          }
+          const waveDefs = [];
+          // 波浪样式：'default' = 多层渐变叠浪（原来的）；'ripple' = 浪尖回声。
+          // 老配置里没有 waveStyle → 走 default，画面和以前一模一样。
+          if (String(c.waveStyle || 'default') !== 'ripple') {
+            waveDefs.push(h('linearGradient', { id: 'stageWaveFront', x1: '0', y1: '0', x2: '0', y2: '1' }, [
+              h('stop', { offset: '0', 'stop-color': accent(), 'stop-opacity': '0.98' }),
+              h('stop', { offset: '1', 'stop-color': accent(), 'stop-opacity': '0.42' }),
+            ]));
+            return [
+              h('defs', null, waveDefs),
+              ...paintQueue.map(item => h('path', {
+                // 按槽位定 key：换频段时原地改 d/fill，不依赖 keyed 子节点重排
+                key: 'waveSlot' + item.slot,
+                d: wavePath(waves.value[item.band], W, mh, item.look.base, item.look.amp),
+                fill: rainbow
+                  ? layerColor(item.band)
+                  : (item.slot === paintQueue.length - 1 ? 'url(#stageWaveFront)' : accent()),
+                style: {
+                  opacity: item.opa,
+                  filter: item.blur ? 'blur(' + item.blur + 'px)' : 'none',
+                },
+              })),
+            ];
+          }
+          // —— 浪尖回声：每层一条主浪，时间线只在最上层 ——
+          // 照 spectrum-strip.html 的 RIPPLE：面积渐变 + 回声线 + 浪峰线
+          // + 粗辉线 + 主浪线 + 浪尖白光。
+          //
+          // 层数 / 层分布 / 每层不透明与模糊照旧生效（每层画的都是当前帧的真实曲线）；
+          // 但**回声线 / 浪峰线 / 浪尖白光只在最上层**（paintQueue 最后一位）画：
+          // 原版只有一条波，它的"上一帧残影"也只有一份。三层各拖一条 echo + crest
+          // 就是一屏八九条线、看着像上一帧没擦掉的原因。
+          //
+          // 颜色（配色=单色）：
+          //   · 频谱颜色=封面色 → 自动从封面色推三段相近色（a/b/c）：
+          //     线用横向 ink（左 a → 中 b → 右 c），面积用纵向（底 a → 中 b → 顶 c）；
+          //   · 频谱颜色=自定义 → 默认纯单色（waveSolidGrad=false），开了开关才渐变；
+          // 配色=按频率渐变 → 仍按各层频段 layerColor 取纯色，不叠这条渐变。
+          const solidGrad = !rainbow && (specMode() === 'accent' || c.waveSolidGrad === true);
+          const solidPalette = solidGrad ? waveAnalogPalette(accent()) : null;
+          if (solidGrad) {
+            waveDefs.push(h('linearGradient', {
+              id: 'waveRippleInk',
+              gradientUnits: 'userSpaceOnUse',
+              x1: '0', y1: '0', x2: String(W), y2: '0',
+            }, [
+              h('stop', { offset: '0', 'stop-color': solidPalette[0] }),
+              h('stop', { offset: '0.5', 'stop-color': solidPalette[1] }),
+              h('stop', { offset: '1', 'stop-color': solidPalette[2] }),
+            ]));
+          }
+          const waveNodes = paintQueue.map(item => {
+            const raw = waves.value[item.band] || [];
+            if (raw.length < 2) return null;
+            const slotIdx = item.slot;
+            const top = slotIdx === paintQueue.length - 1;
+            const bandCol = rainbow ? layerColor(item.band) : accent();
+            const lineCol = solidGrad ? 'url(#waveRippleInk)' : bandCol;
+            const fillCols = solidGrad ? solidPalette : [bandCol, bandCol, bandCol];
+            const waveV = rippleSmooth(raw, 3);
+            const dWave = waveCurveD(waveV, W, mh, item.look.base, item.look.amp);
+            const fillId = 'waveRippleFill' + slotIdx;
+            waveDefs.push(
+              // 面积填充：底部很淡（3.5%）→ 中部 37% → 顶部 74%，照原版 09/5f/bc
+              h('linearGradient', {
+                id: fillId,
+                gradientUnits: 'userSpaceOnUse',
+                x1: '0', y1: String(mh), x2: '0', y2: '0',
+              }, [
+                h('stop', { offset: '0', 'stop-color': fillCols[0], 'stop-opacity': '0.035' }),
+                h('stop', { offset: '0.5', 'stop-color': fillCols[1], 'stop-opacity': '0.373' }),
+                h('stop', { offset: '1', 'stop-color': fillCols[2], 'stop-opacity': '0.737' }),
               ]),
-            ]),
-            ...paintQueue.map((item, qi) => h('path', {
-              key: 'wave' + item.li,
-              d: wavePath(waves.value[item.li], W, mh, item.layer.base, item.layer.amp),
-              fill: rainbow
-                ? layerColor(item.li)
-                : (qi === paintQueue.length - 1 ? 'url(#stageWaveFront)' : accent()),
+            );
+            const stroke = (key, d, col, wpx, opa) => h('path', {
+              key,
+              d,
+              fill: 'none',
+              stroke: col,
+              'stroke-width': wpx,
+              'stroke-opacity': opa,
+              'stroke-linecap': 'round',
+              'stroke-linejoin': 'round',
+            });
+            const kids = [
+              h('path', {
+                key: 'fill',
+                d: 'M0,' + mh + ' L' + dWave.slice(1) + ' L' + W + ',' + mh + ' Z',
+                fill: 'url(#' + fillId + ')',
+                stroke: 'none',
+              }),
+            ];
+            if (top) {
+              const pv = ripplePivot(waveV);
+              waveDefs.push(
+                // 浪尖白光：以最高峰为中心，±13% 屏宽内由白渐隐（只跟最上层的主浪）
+                h('linearGradient', {
+                  id: 'waveRippleHalo',
+                  gradientUnits: 'userSpaceOnUse',
+                  x1: '0', y1: '0', x2: String(W), y2: '0',
+                }, [[-0.13, '0'], [-0.04, '0.467'], [0, '1'], [0.04, '0.467'], [0.13, '0']].map(pair => h('stop', {
+                  offset: Math.max(0, Math.min(1, pv + pair[0])).toFixed(4),
+                  'stop-color': '#ffffff',
+                  'stop-opacity': pair[1],
+                }))),
+              );
+              // 回声线 / 浪峰线各自可关（waveEchoLine / waveCrestLine，缺省都画）
+              if (c.waveEchoLine !== false) {
+                const echoV = rippleSmooth(waveEcho[item.band] || raw, 5).map(v => v * 0.72);
+                kids.push(stroke('echo', waveCurveD(echoV, W, mh, item.look.base, item.look.amp), lineCol, '1.4', '0.68'));
+              }
+              if (c.waveCrestLine !== false) {
+                const crestV = rippleSmooth(waveCrest[item.band] || raw, 3);
+                kids.push(stroke('crest', waveCurveD(crestV, W, mh, item.look.base, item.look.amp), lineCol, '1', '0.42'));
+              }
+            }
+            kids.push(stroke('glow', dWave, lineCol, '7', '0.13'));
+            kids.push(stroke('main', dWave, lineCol, '2.2', '1'));
+            if (top) kids.push(stroke('halo', dWave, 'url(#waveRippleHalo)', '1.6', '1'));
+            return h('g', {
+              key: 'waveSlot' + slotIdx,
               style: {
-                opacity: item.layer.opacity,
-                filter: item.layer.blur === '0' ? 'none' : 'blur(' + item.layer.blur + ')',
+                opacity: item.opa,
+                filter: item.blur ? 'blur(' + item.blur + 'px)' : 'none',
               },
-            })),
-          ]);
+            }, kids);
+          }).filter(Boolean);
+          return [h('defs', null, waveDefs), ...waveNodes];
+        };
 
-        // 倒影：把频谱沿"桌面"镜像一层翻到上方，低透明度 + 双向遮罩
-        // 用两个 mask 求交集：横向两端淡出（EDGE_FADE）+ 纵向越远越淡
+        // ---- 倒影：上下翻转一层，贴到**窗口最上边**（1.25.37）----
+        // 之前挂在频谱正上方（bottom: mh 那块），而那正好是歌词的地盘 ——
+        // 一层 20% 左右的波糊在字上，看着像画面脏了，也读不出"镜像"。
+        // 现在贴顶：翻转后基线贴着窗口上沿、峰尖朝下，跟底部的频谱分处两头，
+        // 中间整块留给歌词 —— 这个构图的道理跟"桌面倒影"是一样的，
+        // 只不过镜面挪到了天花板。
         const mirrorOn = c.specMirror === true;
         const mirrorK = Math.max(0, Math.min(100, Number(c.specMirrorAmt) || 0)) / 100;
-        const vFade = 'linear-gradient(to top, rgba(0,0,0,.9) 0%, rgba(0,0,0,.42) 42%, rgba(0,0,0,0) 94%)';
+        // 方向是 to bottom：贴着上沿那一截最实，越往下越淡。
+        // （上一版写的是 to top，结果"离镜面越远越亮"，接缝那儿是空的 —— 反了。）
+        // 四段而不是三段：86% 就收到 0，让它贴边上散掉，
+        // 否则频谱高度一开到 20% 以上，这层会一路漫到歌词上，又回到"画面脏了"。
+        const vFade = 'linear-gradient(to bottom, rgba(0,0,0,.94) 0%, rgba(0,0,0,.40) 34%, rgba(0,0,0,.10) 62%, rgba(0,0,0,0) 86%)';
+        // 镜像不挂在这块 flex 里（它要贴窗口上沿），算好放进槽里由 renderInner 取走
+        specMirrorSlot = mirrorOn && mirrorK > 0
+          ? h('div', {
+            key: 'specMirror',
+            style: {
+              position: 'absolute',
+              left: '0',
+              right: '0',
+              top: '0',
+              // 画布高度跟 ch 走：flip 之后基线在上沿、柱子往下长，
+              // 画布给矮了会把最长那几根的尾巴切掉
+              height: ch + 'px',
+              overflow: 'hidden',
+              // 浓度按 1:1 算：100% 就是"跟频谱本身一样浓"，不是再打个折扣。
+              // 之前乘了 0.55，滑到 100% 也只有一半多点，跟滑条的读数对不上。
+              // 想让它更淡是把滑条往左拉，不该在代码里偷偷压一档。
+              // 暂停屏保时一起收掉：镜像挂在背景层里，不再跟着父节点淡出，
+              // 所以 idleCover 这一项得自己乘进来。
+              opacity: (mirrorK * (idleCover.value ? 0 : 1)).toFixed(3),
+              transition: 'opacity .42s ease',
+              pointerEvents: 'none',
+              // 压在背景各层之上（含噪点），但仍然在 isolation 组里，
+              // 所以永远在歌词和标题下面
+              zIndex: String(bgZ('grain') + 6),
+              maskImage: EDGE_FADE + ', ' + vFade,
+              WebkitMaskImage: EDGE_FADE + ', ' + vFade,
+              maskComposite: 'intersect',
+              WebkitMaskComposite: 'source-in',
+            },
+          }, [
+            h('svg', {
+              width: '100%',
+              height: ch,
+              viewBox: '0 0 ' + W + ' ' + ch,
+              preserveAspectRatio: 'none',
+              style: { display: 'block' },
+            }, [
+              // translate 到画布底再 scale(1,-1)：翻完之后基线落在 y=0，也就是窗口上沿
+              h('g', { transform: 'translate(0,' + ch + ') scale(1,-1)' }, buildChildren()),
+            ]),
+          ])
+          : null;
 
         return h('div', {
           style: {
@@ -4329,35 +5787,6 @@ export function activateWindow(ctx) {
             transition: 'opacity .42s ease',
           },
         }, [
-          mirrorOn && mirrorK > 0
-            ? h('div', {
-              key: 'specReflect',
-              style: {
-                position: 'absolute',
-                left: '0',
-                right: '0',
-                bottom: mh + 'px',
-                height: mh + 'px',
-                overflow: 'hidden',
-                opacity: String((mirrorK * 0.55).toFixed(3)),
-                pointerEvents: 'none',
-                maskImage: EDGE_FADE + ', ' + vFade,
-                WebkitMaskImage: EDGE_FADE + ', ' + vFade,
-                maskComposite: 'intersect',
-                WebkitMaskComposite: 'source-in',
-              },
-            }, [
-              h('svg', {
-                width: '100%',
-                height: mh,
-                viewBox: '0 0 ' + W + ' ' + mh,
-                preserveAspectRatio: 'none',
-                style: { display: 'block' },
-              }, [
-                h('g', { transform: 'translate(0,' + mh + ') scale(1,-1)' }, buildChildren()),
-              ]),
-            ])
-            : null,
           h('div', {
             key: 'specMain',
             style: {
@@ -4365,7 +5794,9 @@ export function activateWindow(ctx) {
               left: '0',
               right: '0',
               bottom: '0',
-              height: mh + 'px',
+              // 画布比频谱区高 SPEC_OVER 倍，多出来的那一截向上伸出，
+              // 留给冲过 100% 的柱子。外层容器的 height 仍是 mh，布局不动。
+              height: ch + 'px',
               overflow: 'hidden',
               maskImage: EDGE_FADE,
               WebkitMaskImage: EDGE_FADE,
@@ -4373,8 +5804,8 @@ export function activateWindow(ctx) {
           }, [
             h('svg', {
               width: '100%',
-              height: mh,
-              viewBox: '0 0 ' + W + ' ' + mh,
+              height: ch,
+              viewBox: '0 0 ' + W + ' ' + ch,
               preserveAspectRatio: 'none',
               style: { display: 'block', position: 'absolute', left: '0', bottom: '0' },
             }, buildChildren()),
@@ -4530,7 +5961,398 @@ export function activateWindow(ctx) {
         ]);
       };
 
-      const sideStrip = side => {
+      // ==========================================================================
+      // 侧边：星翼
+      //
+      // 原版星翼是「正中一颗亮核 + 两翼细丝 + 鼓点炸开一圈流星」。直接把它缩到
+      // 侧边那条 60~90px 的窄带里会变成一团糊 —— 它的横向铺陈是最吃宽度的部分。
+      // 所以这里换轴不换骨：把那条**横向光轴立成竖直的贴边芯线**，两翼改成从
+      // 芯线往窗内伸出的羽丝扇。根部收在边缘、尖端在窗内张开、越远越淡，
+      // 于是「亮核在近处、翼尖散在远处」这个关系原样保住了。
+      //
+      // 强弱怎么读：每根羽丝固定占一条纵槽（位置不动），长度只由它那一段
+      // 频率的电平决定。低频在上、高频在下，扫一眼就知道哪一段在响。
+      // 颜色也参与读数：只有伸得远的丝才走得到深色段，弱频段的丝只在近端亮一截。
+      //
+      // 这个函数只依赖 canvas 和参数（曲线、配色、尺寸），不读 cfg / ref ——
+      // 样张脚本可以把这一段原样抽出来跑，看到的就是窗口里跑的那份代码。
+      // >>> side-wing-paint
+      // 侧边：星翼。
+      //
+      // 这一段就是 spectrum-silk.html 里的 nova()，连同它依赖的 line / halo /
+      // gradient / litLine / grains / palette 一起原样搬过来 —— 算法、配色、
+      // 粒子数、每一处系数都没动。唯一的改动在下面的 sideWingPaint：
+      // 用一次矩阵把画布坐标对调，让原图的**长轴变成竖直**、短轴变成横向。
+      //
+      // 原图是「cx 在中间、两翼向左右展开」；对调之后 cx 落在窗口高度的中间，
+      // 两翼变成上下展开，垂直方向（原来的 cy 两侧）变成往窗内的进深。
+      // 所以左右两条侧边各画一半：贴着窗口边缘那一刀正好是原图的对称轴。
+      const WING = (() => {
+        const TAU = Math.PI * 2;
+        const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+        const lerp = (a, b, t) => a + (b - a) * t;
+        const read = (a, u) => {
+          const p = clamp(u) * 127, i = p | 0;
+          return lerp(a[i], a[Math.min(127, i + 1)], p - i);
+        };
+        const palette = { ice: [117, 222, 255], jade: [121, 244, 204], amber: [255, 182, 100], white: [227, 248, 255] };
+        const rgba = (rgb, a) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${clamp(a)})`;
+        function line(g, pts, color, width = 1, alpha = 1) {
+          g.globalAlpha = clamp(alpha);g.strokeStyle = color;g.lineWidth = width;g.lineCap = 'round';g.lineJoin = 'round';
+          g.beginPath();pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));g.stroke();
+        }
+        function poly(g, pts, color, alpha = 1) {
+          g.globalAlpha = clamp(alpha);g.fillStyle = color;g.beginPath();pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));g.closePath();g.fill();
+        }
+        function ellipse(g, x, y, rx, ry, color, alpha = 1) {
+          if (rx <= 0 || ry <= 0) return;
+          g.globalAlpha = clamp(alpha);g.fillStyle = color;g.beginPath();g.ellipse(x, y, rx, ry, 0, 0, TAU);g.fill();
+        }
+        function halo(g, x, y, rx, ry, rgb, alpha) {
+          if (alpha <= 0) return;
+          g.save();g.translate(x, y);g.scale(rx, ry);
+          const gd = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+          gd.addColorStop(0, rgba(rgb, alpha));gd.addColorStop(.13, rgba(rgb, alpha * .5));gd.addColorStop(.43, rgba(rgb, alpha * .15));gd.addColorStop(1, rgba(rgb, 0));
+          ellipse(g, 0, 0, 1, 1, gd);g.restore();
+        }
+        function gradient(g, x1, y1, x2, y2, stops) {
+          const gd = g.createLinearGradient(x1, y1, x2, y2);
+          stops.forEach(([p, c]) => gd.addColorStop(p, c));return gd;
+        }
+        function litLine(g, pts, color, width = 1, alpha = 1, glow = 1) {
+          line(g, pts, color, width * 7 * glow, alpha * .035);
+          line(g, pts, color, width * 3 * glow, alpha * .13);
+          line(g, pts, color, width, alpha);
+        }
+        const hash = (a, b = 0) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453123; return v - Math.floor(v); };
+        const grains = Array.from({ length: 3600 }, (_, i) => [hash(i, 17), hash(i, 22), hash(i, 3), hash(i, 83), hash(i, 54)]);
+        const sin = Math.sin, cos = Math.cos, pi = Math.PI;
+        function ink(g, w, colors) { return gradient(g, 0, 0, w, 0, colors.map((c, i) => [i / (colors.length - 1), c])); }
+        function glow(g, x, y, rx, ry, c, a) { halo(g, x, y, rx, ry, c, a); }
+        const mixRgb = (a, b, k) => [Math.round(a[0] + (b[0] - a[0]) * k), Math.round(a[1] + (b[1] - a[1]) * k), Math.round(a[2] + (b[2] - a[2]) * k)];
+        const cssRgb = c => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+        // 自选色/封面色重染：保留原版「两端深、中段亮、芯近白」的层次，
+        // 只把色相族整体换成 tint，所以换色后光影结构和原来的星翼是同一套。
+        const reTint = tint => {
+          const dark = [10, 6, 22];
+          const white = [255, 255, 255];
+          const deep = mixRgb(tint, dark, .68);
+          const d2 = mixRgb(tint, dark, .42);
+          const m1 = mixRgb(tint, white, .16);
+          const m2 = mixRgb(tint, white, .46);
+          const pale = mixRgb(tint, white, .84);
+          return {
+            grad: [deep, d2, m1, m2, pale, m2, m1, d2, deep].map(cssRgb),
+            outer: mixRgb(tint, dark, .16),
+            inner: mixRgb(tint, white, .22),
+            core: mixRgb(tint, white, .56),
+            white: mixRgb(tint, white, .82),
+          };
+        };
+        function nova(g, w, h, M, f, P, tint) {
+          const cx = w * .5, cy = h * .51, b = P.beat, q = P.flash, t = P.high, tm = P.turn;
+          const tc = tint ? reTint(tint) : null;
+          g.globalCompositeOperation = 'lighter';
+          const grad = ink(g, w, tc ? tc.grad : ['#5017ff', '#7037ff', '#ee5bac', '#ffccb6', '#fff8ec', '#ffccb6', '#e84699', '#673aff', '#4421fd']);
+          const cOuter = tc ? tc.outer : [153, 39, 250], cInner = tc ? tc.inner : [255, 84, 97];
+          const cCore = tc ? tc.core : [255, 157, 123], cWhite = tc ? tc.white : palette.white;
+          for (const side of [-1, 1]) {
+            glow(g, cx + side * w * .205, cy, w * .31, h * .57, cOuter, .31 + .25 * b);
+            glow(g, cx + side * w * .085, cy, w * .172, h * .52, cInner, .45 + .32 * q);
+            for (let i = 0; i < 114; i++) {
+              const [u, p, l, d, j] = grains[i + 113], e = read(P.v, .06 + u * .81), sign = i % 3 ? -1 : 1;
+              const len = (.18 + .74 * u + .065 * sin(tm * 2 + i)) * (.6 + .32 * e + .24 * b), end = cx + side * w * .47 * len;
+              const yy = cy + sign * h * (.06 + .26 * l + .13 * q) * (.44 + .46 * e + .36 * b) * (.78 + .2 * sin(5 * u + tm * 1.25));
+              const root = cy + sign * h * .056 * (d - .5), bend = sign * h * (.04 + .22 * (1 - u)) * (.45 + e + b * .5);
+              g.beginPath();g.moveTo(cx, root);g.bezierCurveTo(cx + side * w * .14, root - bend * .34, cx + side * w * len * .29, yy + bend * .52, end, yy);
+              g.lineWidth = .42 + 1.1 * j ** 6;g.strokeStyle = grad;g.globalAlpha = clamp((.047 + .4 * p ** 6) * (.4 + e + .32 * b));g.stroke();
+              if (i % 7 === 0) { g.lineWidth = 3;g.globalAlpha = .044;g.stroke(); }
+            }
+            // Separate trailing feather tips remain legible even in a 30 px slot.
+            for (let j = 0; j < 17; j++) {
+              const u = j / 16, e = read(P.v, .13 + u * .76), spread = .57 + .18 * P.mid + .28 * b;
+              const dx = side * w * spread, dy = h * (.17 + .13 * e + .11 * b + .055 * sin(tm * 2 + u * 3));
+              g.beginPath();g.moveTo(cx + dx * .048, cy);
+              g.bezierCurveTo(cx + dx * .19, cy + dy * .23, cx + dx * (.19 + .08 * u), cy - dy * (1.6 - .7 * u), cx + dx * (.32 + .13 * u), cy - dy * (.92 - .88 * u));
+              g.lineWidth = j % 4 === 0 ? 1.05 : .52;g.strokeStyle = grad;g.globalAlpha = (j % 4 === 0 ? .52 : .17) * (.4 + e * .52 + b * .45);g.stroke();
+            }
+            g.fillStyle = grad;
+            for (let i = 0; i < Math.min(900, w * 1.25); i++) {
+              const [p, s, l, d, k] = grains[i + (side > 0 ? 900 : 0)];const z = (p + P.travel * (.3 + .34 * d)) % 1;
+              const r = z ** 1.6, u = .024 + r * .91, e = read(P.v, u), rise = (.15 + .34 * e + .33 * t + .38 * b);
+              const x = cx + side * r * w * .5, y = cy + (s > .68 ? 1 : -1) * h * rise * (.12 + .53 * l) * sin(r * 2.86) ** .8 + (k - .5) * h * d ** 5 * (.34 + .57 * q);
+              g.globalAlpha = clamp((.1 + .72 * k ** 3) * sin(pi * z) * (.48 + e + q));g.fillStyle = grad;g.fillRect(x, y, .51 + k * k * 1.6, .51 + k * k * .9);
+            }
+          }
+          for (const ev of P.bursts) {
+            for (let i = 0; i < 175; i++) {
+              const [u, p, l, d, k] = grains[i + Math.floor(ev.seed * 900)], a = u * TAU, age = ev.age;
+              const r = (1 - (1 - age) ** 3) * (.22 + .8 * d), x = cx + w * .49 * cos(a) * r, y = cy + h * .56 * sin(a) * r;
+              const alpha = ev.power * (1 - age) ** 2 * (.4 + .6 * k);
+              line(g, [[lerp(cx, x, .81 + .14 * l), lerp(cy, y, .81 + .14 * l)], [x, y]], grad, .5 + p * .66, alpha);
+            }
+          }
+          // 中心光核（竖版下 = 贴窗边、窗高正中的翼根）跟着节奏亮灭：
+          // beat 是低频起音的指数衰减包络（重拍≈1，约 0.3 秒回落），flash 给少量加成。
+          // 静息时压到三成左右、半径也缩一点；重拍时亮度和光晕一起顶上去。
+          const pulse = Math.max(0, Math.min(1, (Number(b) || 0) + (Number(q) || 0) * .2));
+          glow(g, cx, cy, w * .14 * (.76 + .44 * pulse), h * .31 * (.74 + .42 * pulse), cCore, .93 * (.16 + .84 * pulse));
+          glow(g, cx, cy, w * .067 * (.82 + .36 * pulse), h * .25 * (.8 + .34 * pulse), cWhite, .9 * (.2 + .8 * pulse));
+          litLine(g, [[w * .16, cy], [w * .84, cy]], grad, .76, .28 + .36 * pulse);
+          // 光核「灭」的那一半：叠加混合只能越叠越亮，压不下去，
+          // 所以静息时在中心用 destination-out 擦掉一截（最多 86%），
+          // 重拍 pulse→1 时擦除归零，中心回到最亮。擦掉的是透明度，
+          // 亮底上露出的是底、暗底上露出的是夜色，两种主题都成立。
+          const cut = (1 - pulse) * .84;
+          if (cut > .01) {
+            g.save();
+            g.globalCompositeOperation = 'destination-out';
+            g.translate(cx, cy);
+            g.scale(w * .17, h * .3);
+            const gd = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+            gd.addColorStop(0, 'rgba(0,0,0,' + cut.toFixed(3) + ')');
+            gd.addColorStop(.3, 'rgba(0,0,0,' + (cut * .82).toFixed(3) + ')');
+            gd.addColorStop(.64, 'rgba(0,0,0,' + (cut * .3).toFixed(3) + ')');
+            gd.addColorStop(1, 'rgba(0,0,0,0)');
+            g.fillStyle = gd;
+            g.fillRect(-1, -1, 2, 2);
+            g.restore();
+          }
+        }
+        return { nova, hash };
+      })();
+
+      // 只做坐标对调，不动画笔：
+      //   nova 的 x（长轴）→ 画布的 y
+      //   nova 的 y（短轴，cy 在正中）→ 画布的 x（cy 那一条落在窗口边缘）
+      // 于是「横着的星翼」原地转成竖的，翼根还在正中，只是贴着窗口边。
+      //
+      // 画布宽度不能只开到 depth：nova 的光晕在短轴方向的半径是 h * .57，
+      // 而翼展 depth 对应 h * .49（h = depth/.49），光晕天然要伸出 1.163 倍。
+      // 原来画布在 depth 处截止，光晕还没衰减到 0 就被硬切一刀，叠到窗底上就是
+      // 一条竖直的明暗分界线。现在画布开到 .63*h 装下整圈光晕，再多出来的一小截
+      // 用 destination-in 横向淡出，保证内缘（窗内那一侧）收到 alpha = 0。
+      const WING_PAINT_SPAN = 0.63;
+      const WING_FADE_FROM = 0.58;
+      const wingPaintSpan = depth => Math.max(depth, (depth / 0.49) * WING_PAINT_SPAN);
+      const sideWingPaint = (cv, P, o) => {
+        const dpr = Math.max(1, o.dpr || 1);
+        const hn = o.depth / .49;   // .49 = 原图 cy 到短轴边缘的比例，对应翼展 depth
+        const cy = hn * .51;
+        const span = wingPaintSpan(o.depth);
+        const pw = Math.max(1, Math.round(span * dpr));
+        const ph = Math.max(1, Math.round(o.hang * dpr));
+        if (cv.width !== pw || cv.height !== ph) {
+          cv.width = pw;
+          cv.height = ph;
+        }
+        const g = cv.getContext('2d');
+        if (!g) return;
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.clearRect(0, 0, pw, ph);
+        const tint = Array.isArray(o.tint) && o.tint.length >= 3
+          ? [0, 1, 2].map(i => Math.max(0, Math.min(255, Number(o.tint[i]) || 0)))
+          : null;
+        g.setTransform(0, dpr, dpr, 0, -dpr * cy, 0);
+        WING.nova(g, o.hang, hn, 0, 0, P, tint);
+        // 内缘淡出：光晕自己在 0.57*h 处已经收到 0，这一刀只把极少数会甩得更远的
+        // 粒子和羽尖平滑收掉，避免它们撞在画布内缘露出硬边
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.globalAlpha = 1;
+        g.globalCompositeOperation = 'destination-in';
+        const fadeFrom = Math.max(1, Math.min(pw - 1, hn * WING_FADE_FROM * dpr));
+        // 淡到「离右缘还有 2 个 CSS 像素」就归零，最后两像素保证 alpha 严格为 0
+        const fadeEnd = Math.max(fadeFrom + 1, pw - 2 * dpr);
+        const gd = g.createLinearGradient(fadeFrom, 0, fadeEnd, 0);
+        gd.addColorStop(0, 'rgba(0,0,0,1)');
+        gd.addColorStop(1, 'rgba(0,0,0,0)');
+        g.fillStyle = gd;
+        g.fillRect(0, 0, pw, ph);
+        g.globalAlpha = 1;
+        g.globalCompositeOperation = 'source-over';
+      };
+      // <<< side-wing-paint
+
+
+      // —— 侧边：星翼的运行时状态 ——
+      // 一条离屏画布画一次，左右两条边各拷一份：原图本来左右对称，
+      // 两边分别算一遍只是白烧一倍的 CPU，画面一个像素都不会变。
+      let wingOff = null;
+      let wingBins = null;
+      let wingCurve = null;       // 128 档平滑读数（原版 analyser 的 v），nova 的 read() 也按 128 档取
+      let wingPrev = null;        // 上一帧的平滑读数，用来算原版的 d（正向增量）
+      let wingClock = 0;
+      let wingTurn = 0;
+      let wingTravel = 0;
+      let wingBeat = 0;
+      let wingFlash = 0;
+      let wingLast = -1;
+      let wingEvents = [];
+      const wingCanvases = { left: null, right: null };
+
+      const wingDepth = () => Math.max(24, Math.min(180, Number(cfg.value.wingSpan) || 76));
+
+      const sideWing = side => {
+        const depth = wingDepth();
+        // 容器的宽跟画布 CSS 宽一致（比翼展多出光晕那圈余量，见 sideWingPaint 注释），
+        // canvas 的 width:100% 才不会被压扁
+        const span = wingPaintSpan(depth);
+        return h('div', {
+          key: 'wing-' + side,
+          ref: el => {
+            wingCanvases[side] = null;
+            if (!el) return;
+            let cv = el.__wing;
+            if (!cv) {
+              cv = document.createElement('canvas');
+              cv.style.width = '100%';
+              cv.style.height = '100%';
+              cv.style.display = 'block';
+              el.__wing = cv;
+            }
+            if (cv.parentNode !== el) el.appendChild(cv);
+            wingCanvases[side] = cv;
+          },
+          style: {
+            position: 'absolute',
+            top: '0',
+            [side]: '0',
+            width: span + 'px',
+            height: '100%',
+            pointerEvents: 'none',
+            // 右翼镜像：原图那条对称轴永远贴着窗口边
+            transform: side === 'left' ? 'none' : 'scaleX(-1)',
+          },
+        });
+      };
+
+      // 星翼的数据前半段：就是原版 spectrum-silk.html 的 analyser()。
+      //
+      // 原版每帧拿到 128 档 log 频段读数 v，先按「起 78/s、落 16/s」smoothBand 平滑，
+      // 再用这一帧相对上一帧的正向增量 d 算低/中高频的上升速率，喂出两个各自
+      // 指数衰减的包络：
+      //   beat  —— 低频（0..35 档）起音，衰减 exp(-7.2·dt)，驱动翼根张开与光晕
+      //   flash —— 中高频（35..121 档）起音，衰减 exp(-10·dt)，驱动羽片抖散
+      // 鼓点爆发事件的三个条件、短窗刷新、0.72 秒寿命、travel/turn 的推进系数
+      // 也逐项照抄。这样 P 里每个字段的语义和量级都和原版 nova() 期望的一致，
+      // 不再拿插件的 BPM 拍点（beamPunch）去顶原版的 beat。
+      //
+      // 唯一适配的是数据源：插件没有原版录好的 128 档数据，只能把宿主 bin 重采样到
+      // 128 档 —— 走和柱形/波浪同一把 axisPos 尺子（见「基础映射可共用」），
+      // 归一化沿用插件这根随段落的量尺（specLo / specHi）。
+      const wingAvg = (a, from, to) => {
+        let s = 0;
+        for (let i = from; i < to; i++) s += a[i] || 0;
+        return s / Math.max(1, to - from);
+      };
+      const drawSideWings = dtMs => {
+        const c = cfg.value;
+        if (!c.sideBars || String(c.sideMode) !== 'wing') return;
+        const left = wingCanvases.left;
+        const right = wingCanvases.right;
+        if (!left && !right) return;
+        const dtSec = (Number(dtMs) > 0 ? Number(dtMs) : 16.7) / 1000;
+        const hang = Math.max(40, Math.round(size.value.h));
+        const depth = wingDepth();
+
+        // ① 128 档读数 + 原版 smoothBand（上升 1-exp(-dt*78)、下降 1-exp(-dt*16)）
+        if (!wingCurve) {
+          wingCurve = new Float32Array(128);
+          wingPrev = new Float32Array(128);
+        }
+        const bins = wingBins;
+        const binN = bins ? bins.length : 0;
+        const rulerSpan = Math.max(1e-4, specHi - specLo);
+        const up = 1 - Math.exp(-dtSec * 78);
+        const down = 1 - Math.exp(-dtSec * 16);
+        for (let i = 0; i < 128; i++) {
+          let raw = 0;
+          if (binN > 2) {
+            const pos = axisPos(i / 127) * (binN - 1);
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(binN - 1, i0 + 1);
+            const f = pos - i0;
+            raw = (bins[i0] || 0) * (1 - f) + (bins[i1] || 0) * f;
+          }
+          const target = Math.max(0, Math.min(1, (raw - specLo) / rulerSpan));
+          const prev = wingCurve[i];
+          wingCurve[i] = prev + (target - prev) * (target > prev ? up : down);
+        }
+
+        // ② d：每 1/60 秒的正向增量（原版实时模式：max(0, x-old) / max(.3, 60·dt)）
+        const dScale = 1 / Math.max(0.3, 60 * dtSec);
+        const avgRise = (from, to) => {
+          let s = 0;
+          for (let i = from; i < to; i++) {
+            const dv = wingCurve[i] - wingPrev[i];
+            if (dv > 0) s += dv;
+          }
+          return (s * dScale) / Math.max(1, to - from);
+        };
+        const ba = avgRise(0, 35);
+        const ha = avgRise(35, 121);
+        wingPrev.set(wingCurve);
+        const bass = wingAvg(wingCurve, 0, 35);
+        const mid = wingAvg(wingCurve, 35, 82);
+        const high = wingAvg(wingCurve, 82, 121);
+        const clamp01 = x => Math.max(0, Math.min(1, x));
+
+        // ③ 两个包络 + 鼓点爆发事件（原版 analyser 385–394 行逐项对应）
+        wingClock += dtSec;
+        const before = wingBeat;
+        wingBeat = Math.max(wingBeat * Math.exp(-7.2 * dtSec), clamp01((ba - 0.012) * 14));
+        wingFlash = Math.max(wingFlash * Math.exp(-10 * dtSec), clamp01((ha - 0.009) * 11));
+        if (wingBeat > 0.25 && wingBeat > before + 0.055 && wingClock - wingLast > 0.18) {
+          wingEvents.push({ time: wingClock, power: wingBeat, seed: WING.hash(Math.round(wingClock * 60), 2) });
+          wingLast = wingClock;
+        } else if (wingClock - wingLast < 0.08 && wingEvents.length) {
+          const lastEv = wingEvents[wingEvents.length - 1];
+          lastEv.power = Math.max(lastEv.power, wingBeat);
+        }
+        wingEvents = wingEvents.filter(ev => wingClock - ev.time < 0.72);
+        wingTravel += (0.09 + bass * 0.23 + wingBeat * 0.63) * dtSec;
+        wingTurn += (0.18 + mid * 0.67 + wingFlash * 0.92) * dtSec;
+
+        const P = {
+          v: wingCurve,
+          bass,
+          mid,
+          high,
+          beat: wingBeat,
+          flash: wingFlash,
+          turn: wingTurn,
+          travel: wingTravel,
+          bursts: wingEvents.map(ev => ({
+            time: ev.time,
+            power: ev.power,
+            seed: ev.seed,
+            age: (wingClock - ev.time) / 0.72,
+          })),
+          level: clamp01((bass * 0.37 + mid * 0.38 + high * 0.25) * 2.45),
+        };
+
+        if (!wingOff && typeof document !== 'undefined') wingOff = document.createElement('canvas');
+        if (!wingOff) return;
+        const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
+        // 配色跟侧边另外两种样式同一套三态：频谱色 / 封面色 / 自定义色值，每帧现取
+        sideWingPaint(wingOff, P, { dpr, depth, hang, tint: parseColor(sideInk()) });
+        const pw = wingOff.width;
+        const ph = wingOff.height;
+        for (const cv of [left, right]) {
+          if (!cv) continue;
+          if (cv.width !== pw || cv.height !== ph) {
+            cv.width = pw;
+            cv.height = ph;
+          }
+          const g = cv.getContext('2d');
+          if (!g) continue;
+          g.setTransform(1, 0, 0, 1, 0, 0);
+          g.clearRect(0, 0, pw, ph);
+          g.drawImage(wingOff, 0, 0);
+        }
+      };
+
+const sideStrip = side => {
         const vals = waves.value[2] || [];
         const count = Math.max(8, Math.min(64, Number(cfg.value.tickCount) || 26));
         const maxLen = Math.max(6, Math.min(64, Number(cfg.value.tickLen) || 26));
@@ -4608,7 +6430,42 @@ export function activateWindow(ctx) {
         const midW = Math.max(2, Math.round(bw * 3 * rise));
         // 光晕范围放大：基础 4 倍线宽 + 辉光参数的 3 倍
         const auraW = Math.max(14, Math.round(bw * 4 + glow * 3 * (0.6 + lv * 0.3 + hit * 0.7)));
-        const leftX = mirror ? Math.max(0, Math.round(W - auraW)) : 0;
+        // 容器要装得下垫底那层（比光晕还宽一点），否则它会溢出容器被窗口裁掉
+        const boxW = Math.max(auraW, Math.max(10, Math.round(auraW * 1.25)));
+        const leftX = mirror ? Math.max(0, Math.round(W - boxW)) : 0;
+
+        // 垫底：**叠加光只能在暗底上显形**。
+        // 背景一亮，白上加光还是白 —— 光带就凭空消失（用户原话："背景亮的时候看不到"）。
+        // 金 #f2b544 的亮度约 190，浅米色背景也有 196，两者亮度几乎一样，
+        // 只差色相：所以在这种背景上它看起来只是"一块偏黄的色偏"，不成其为光。
+        // 亮度上不可能再往上加（都到顶了），唯一可靠的办法是给它一个**暗的衬**：
+        // 光带边缘压一圈更深的光色。暗背景上这层压的是本来就黑的地方，看不出来；
+        // 亮背景上它立刻把光带的轮廓勾出来。
+        // 用"更深的同色相"而不是中性黑：亮背景上读起来像这束光的影子，
+        // 不是一条脏黑边（实测中性黑在米色底上是 146 的脏斑，很难看）。
+        // 不用 filter:blur —— 两侧每帧各一个模糊层，代价比频谱画布还高。
+        const backW = Math.max(10, Math.round(auraW * 1.05));
+        const baseRgb = parseColor(base) || [242, 181, 68];
+        const deep = (a) =>
+          'rgba(' + Math.round(baseRgb[0] * 0.22) + ',' +
+          Math.round(baseRgb[1] * 0.22) + ',' +
+          Math.round(baseRgb[2] * 0.24) + ',' + a + ')';
+        const backing = h('div', {
+          key: 'back',
+          style: {
+            position: 'absolute',
+            left: '0',
+            top: (top - spanH * 0.05).toFixed(1) + 'px',
+            width: backW + 'px',
+            height: (spanH * 1.1).toFixed(1) + 'px',
+            backgroundImage: 'radial-gradient(ellipse 100% 50% at 0% 50%,' +
+              deep(0.5) + ' 0%,' +
+              deep(0.34) + ' 30%,' +
+              deep(0.14) + ' 62%,' +
+              deep(0.04) + ' 82%,' +
+              'rgba(0,0,0,0) 100%)',
+          },
+        });
 
         // 一层光：圆心贴边，横向衰减快、纵向衰减慢
         const layer = (w, alpha, lift, key) =>
@@ -4634,12 +6491,13 @@ export function activateWindow(ctx) {
             position: 'absolute',
             top: '0',
             left: leftX + 'px',
-            width: auraW + 'px',
+            width: boxW + 'px',
             height: '100%',
             pointerEvents: 'none',
             transform: mirror ? 'scaleX(-1)' : 'none',
           },
         }, [
+          backing,
           layer(auraW, (0.24 + lv * 0.1 + hit * 0.22) * lum, 0.06, 'aura'),
           layer(midW, (0.55 + lv * 0.12 + hit * 0.22) * lum, 0.24, 'mid'),
           layer(coreW, 0.95 * lum, 0.44, 'core'),
@@ -4650,7 +6508,7 @@ export function activateWindow(ctx) {
                 position: 'absolute',
                 left: '0',
                 top: '0',
-                width: auraW + 'px',
+                width: boxW + 'px',
                 height: '100%',
                 backgroundImage: 'radial-gradient(ellipse 100% 50% at 0% 50%,' +
                   hc(0.38 * hit, 0.34) + ' 0%,' +
@@ -4687,6 +6545,10 @@ export function activateWindow(ctx) {
         const cornerCoverOn = !!c.cornerCover && !!coverSrc;
         const coverSize = Math.round(Math.max(90, Math.min(320,
           Math.min(size.value.w * 0.34, size.value.h * 0.42))));
+
+        // 频谱先算：顶部的镜像层要用它算出来的几何，而背景层在下面几行就要拼了，
+        // 所以不能等到把它当 flex 子节点时才调用。
+        const specBlock = spectrumBlock();
 
         return h('div', {
           ref: rootEl,
@@ -4884,8 +6746,12 @@ export function activateWindow(ctx) {
                 zIndex: String(bgZ('side')),
               },
             }, [
-              c.sideMode !== 'beam' ? sideStrip('left') : sideBeam('left'),
-              c.sideMode !== 'beam' ? sideStrip('right') : sideBeam('right'),
+              c.sideMode === 'wing'
+                ? sideWing('left')
+                : c.sideMode === 'beam' ? sideBeam('left') : sideStrip('left'),
+              c.sideMode === 'wing'
+                ? sideWing('right')
+                : c.sideMode === 'beam' ? sideBeam('right') : sideStrip('right'),
             ])
             : null,
           // 抖动层压在光效之上、文字之下
@@ -4894,6 +6760,9 @@ export function activateWindow(ctx) {
               Math.max(0, Math.min(100, Number(c.grainAmount) || 0)) / 100 * 0.11 * layerK('grain')
             )
             : null,
+          // 频谱镜像：贴窗口上沿那一层。由上面的 spectrumBlock() 填好（它比这里先算），
+          // 放在 bgstack 里而不是频谱那块 flex 里，是为了让歌词继续压在它上面。
+          specMirrorSlot,
           ]),
           h('div', {
             style: {
@@ -4984,7 +6853,7 @@ export function activateWindow(ctx) {
           lyricBlock(),
 
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } }, [
-            spectrumBlock(),
+            specBlock,
             c.progress
               ? (() => {
                 const dragging = dragRatio.value !== null;

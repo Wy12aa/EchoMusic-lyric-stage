@@ -98,6 +98,19 @@ const LOOK_BASE = {
   spectrumStyle: 'wave',
   spectrumHeight: 12,
   layers: 2,
+  waveSmooth: 2,
+  // 波浪外观：'default' = 原来的多层渐变叠浪；'ripple' = 浪尖回声
+  // （主浪线 + 回声/浪峰细线 + 浪尖白光）。老存档没有这个键，一律按 default 画。
+  waveStyle: 'default',
+  // 浪尖回声 + 自定义单色的「单色渐变」开关：关 = 纯单色，开 = 三段相近色沿整条波浪渐变
+  waveSolidGrad: false,
+  // 浪尖回声的两条附属细线开关（只在最上层画；开 = 画，关 = 不画）
+  waveEchoLine: true,
+  waveCrestLine: true,
+  // 频段 → 层 的映射与每层观感（1.25.37）
+  waveSlot: '012',
+  waveOpa0: 13, waveOpa1: 26, waveOpa2: 100,
+  waveBlur0: 9, waveBlur1: 0, waveBlur2: 0,
   spectrumColorMode: 'solid',
   gain: 100,
   punch: 100,
@@ -117,6 +130,8 @@ const LOOK_BASE = {
   beamSpeed: 40,
   tickCount: 26,
   tickLen: 26,
+  // 星翼：从窗口边缘往内伸出的翼展（px，原图短轴半幅）
+  wingSpan: 76,
   // —— 背景光 ——
   bgGlow: true,
   bgGlowStrength: 45,
@@ -301,12 +316,25 @@ const DEFAULTS = {
   // 频谱整体滞后多少毫秒：跟着这台设备/这副耳机走，不进预设（见 PRESET_KEEP）
   specDelay: 0,
   layers: 2,
+  // 1.25.37 新加的波浪项。**必须写在 DEFAULTS 里**，不能只写 LOOK_BASE ——
+  // 设置页的 draft 是 `{...DEFAULTS}` 铺出来的（见 renderSettings 里的 reactive），
+  // LOOK_BASE 只负责"套预设时盖哪一层"。只写 LOOK_BASE 的话 draft 里根本没有这些键，
+  // 滑条拿到 undefined，界面上就是「undefined%」、滑块量程也是 NaN。
+  waveSmooth: 2,
+  waveStyle: 'default',
+  waveSolidGrad: false,
+  waveEchoLine: true,
+  waveCrestLine: true,
+  waveSlot: '012',
+  waveOpa0: 13, waveOpa1: 26, waveOpa2: 100,
+  waveBlur0: 9, waveBlur1: 0, waveBlur2: 0,
   sideBars: true,
   sideMode: 'ticks',
   sideWidth: 3,
   sideLength: 220,
   sideGlow: 10,
   sideHue: 60,
+  wingSpan: 76,
   followAccent: true,
   playedColorMode: 'accent',
   ghostColorMode: 'gray',
@@ -357,6 +385,8 @@ const BUILTIN_PRESETS = [
       sideTint: '#ff4d4d',
       spectrumStyle: 'wave',
       layers: 2,
+      // 这一套是最安静的：波浪配最平滑的一档，让整条线只留乐句的起伏。
+      waveSmooth: 3,
       spectrumHeight: 12,
       spectrumColorMode: 'solid',
       specLowColor: '#ff2f45',
@@ -407,6 +437,7 @@ const BUILTIN_PRESETS = [
       d3LightAng: -35,
       d3LightColor: '#8fc4ff',
       spectrumStyle: 'bars',
+      waveSmooth: 2,
       barWidth: 2,
       barGap: 4,
       spectrumHeight: 13,
@@ -528,6 +559,7 @@ const BUILTIN_PRESETS = [
       bgGlowStrength: 100,
       // —— 频谱（圆环）与侧光 ——
       spectrumStyle: 'ring',
+      waveSmooth: 2,
       spectrumHeight: 13,
       specMirrorAmt: 28,
       gain: 165,
@@ -566,6 +598,7 @@ const BUILTIN_PRESETS = [
       pulseZ: 30,
       pulseSway: 18,
       spectrumStyle: 'bars',
+      waveSmooth: 2,
       barWidth: 2,
       barGap: 6,
       spectrumHeight: 12,
@@ -588,6 +621,14 @@ const BUILTIN_PRESETS = [
   },
 ];
 
+// 设置弹窗顶部的两段说明（标题下那一块）：
+//   · 介绍 = 原来宿主导弹里显示的 manifest.description（改了 manifest 记得两边同步）
+//   · 更新内容 = 最近一版更新了什么
+// 宿主原本把 manifest.description 直接画成标题下的一段文字；现在 define 时传
+// description: ' ' 把它顶掉（不能传空串：宿主对空串会回退到 manifest.description），
+// 由面板自己在顶部画「介绍 / 更新内容」两个页签，再用 CSS 把宿主那条空白段落收起来。
+const ABOUT_TEXT = '可拖到副屏的独立歌词窗：鼓点闪光由 BPM 时钟驱动 —— 从低频起音里自相关测速、起音只用来校准相位，所以鼓点漏一下也不会漏闪、误报也不会多闪。频谱用一把整首歌里固定不动的尺子量：低频到高频按实测倾斜一次拉平，强弱靠整排一起抬高，不逐帧重新归一化 —— 所以强的地方真的画得高、弱的地方就是矮，不会反过来。不占主界面、不替换播放页。高度自定义：排版、字效、3D 角度、频谱形态、背景光逐项可调，四套预设一键换风格 —— 想要什么感觉，自己搭。';
+const UPDATE_TEXT = '优化柱形频谱样式，新增波浪频谱样式并新增可调项，新增侧边样式，新增频谱上下翻转镜像，设置面板小修';
 
 // 设置面板的样式表。
 // 面板渲染在宿主的设置弹窗里（宿主给的是 min(640px, 92vw) 的弹窗，标题栏由宿主画），
@@ -611,6 +652,25 @@ const PANEL_CSS = `
   background:radial-gradient(circle,color-mix(in srgb,var(--ls-a) 84%,transparent),transparent 68%)}
 .ls-bg-b{right:-150px;bottom:-210px;background:radial-gradient(circle,rgba(74,108,240,.72),transparent 68%)}
 .ls-veil{position:absolute;inset:0;background:linear-gradient(140deg,rgba(14,13,18,.34),rgba(9,9,12,.62))}
+
+/* —— 顶部「介绍 / 更新内容」页签（替代宿主原本那行简介）—— */
+/* 只在宿主的插件设置弹窗里、且里面是我们的面板时才收起它自带的描述段和 mt-2 间距，
+   别波及其他插件的设置弹窗（这份 <style> 是挂在 document.head 常驻的） */
+.plugin-settings-dialog:has(.ls-wrap) .dialog-description{display:none!important}
+.plugin-settings-dialog:has(.ls-wrap) .dialog-body{margin-top:0!important}
+.ls-wrap{display:flex;flex-direction:column;gap:10px;min-width:0}
+.ls-about{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:14px;line-height:1.625;
+  color:var(--color-text-secondary,rgba(255,255,255,.6))}
+.ls-about-tabs{display:flex;align-items:flex-end;gap:18px;border-bottom:1px solid rgba(255,255,255,.1)}
+.ls-about-tab{position:relative;border:0;background:none;padding:0 0 7px;margin:0;cursor:pointer;
+  font:inherit;font-size:13px;font-weight:600;line-height:1.4;letter-spacing:.01em;
+  color:var(--color-text-secondary,rgba(255,255,255,.5));transition:color .16s}
+.ls-about-tab:hover{color:var(--color-text-main,rgba(255,255,255,.86))}
+.ls-about-tab.on{color:var(--color-text-main,rgba(255,255,255,.96))}
+.ls-about-tab.on:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:2px;
+  background:var(--color-primary,#f0384a)}
+.ls-about-tab:focus-visible{outline:2px solid var(--color-primary,#f0384a);outline-offset:2px;border-radius:4px}
+.ls-about-txt{padding-top:2px;white-space:pre-wrap;overflow-wrap:anywhere}
 
 .ls-home,.ls-detail{position:relative;display:flex;flex-direction:column;height:100%;padding:13px;gap:10px;min-height:0}
 .ls-top{display:flex;align-items:center;gap:8px;flex:0 0 auto;min-height:28px}
@@ -867,6 +927,8 @@ export function activate(ctx) {
       // 早先是"13 组全摊开 + 折叠"，十几组叠在一起就是一条望不到底的长条；
       // 现在一次只显示一组，其余靠总览那一屏去点
       const view = ref('home');
+      // 弹窗顶部「介绍 / 更新内容」当前看的是哪一页：'intro' 介绍（默认）/ 'update' 更新内容
+      const aboutTab = ref('intro');
       // 新建 / 重命名预设时的内联输入框（宿主的 Electron 渲染进程里 window.prompt 是禁用的，
       // 弹不出系统输入框，所以只能自己在面板里给一个）。
       // mode: 'new' 新建一个 / 'rename' 改现有那个的名字
@@ -1222,18 +1284,24 @@ export function activate(ctx) {
         const lo = Number(min);
         const hi = Number(max);
         const span = hi - lo || 1;
-        const cur = Math.max(lo, Math.min(hi, Number(draft[key])));
+        const raw = Number(draft[key]);
+        const cur = Math.max(lo, Math.min(hi, Number.isFinite(raw) ? raw : lo));
         return Math.round(((cur - lo) / span) * 100) + '%';
       };
 
       const slider = (key, min, max, step, fmt) => {
+        // 兜一道：draft 里没有这个键、或者存的是个坏值，就按 min 显示。
+        // 之前直接把 undefined 传进去 —— value 属性消失（浏览器自己挑个中间值），
+        // 旁边的数字变成 "undefined%"。不静默改 draft，只是显示上不炸。
+        const rawV = Number(draft[key]);
+        const showV = Number.isFinite(rawV) ? rawV : Number(min);
         const node = h('div', { class: 'ls-slider' }, [
           h('input', {
             type: 'range',
             min,
             max,
             step,
-            value: draft[key],
+            value: showV,
             class: 'ls-range',
             style: { '--ls-p': pctOf(key, min, max) },
             onInput: event => {
@@ -1241,7 +1309,7 @@ export function activate(ctx) {
               queueSave();
             },
           }),
-          h('span', { class: 'ls-val' }, fmt(draft[key])),
+          h('span', { class: 'ls-val' }, fmt(showV)),
         ]);
         node.__lsKeys = [key];
         // 把格式化函数挂上去：行内「预设 62%」要跟当前值同一个单位
@@ -1274,11 +1342,15 @@ export function activate(ctx) {
 
       // 选项一律占满整行、做成胶囊：8 个选项的「滚动缓动」挤在 208px 的控件列里
       // 会折成三行、每行长度都不一样，看着像撒了一地
-      const segment = (key, options) => {
+      const segment = (key, options, cur) => {
+        // cur：可选，用来指定"哪个选项算选中"。默认就是 draft[key]，
+        // 但「层顺序」这项在 2 层/3 层下共用同一个键，值得把当前值先归一化再比 ——
+        // 否则切回 2 层时 '012' 和 '01' 对不上，整排按钮会没有一个亮的。
+        const active = cur === undefined ? draft[key] : cur;
         const node = h('div', { class: 'ls-seg' }, options.map(option =>
           h('button', {
             type: 'button',
-            class: 'ls-seg-b' + (draft[key] === option.value ? ' on' : ''),
+            class: 'ls-seg-b' + (active === option.value ? ' on' : ''),
             onClick: () => {
               draft[key] = option.value;
               queueSave();
@@ -1422,6 +1494,55 @@ export function activate(ctx) {
         return wrap;
       };
       const subField = (text, control, hint) => indent(field(text, control, hint));
+
+      // 层分布：一个槽位一行（最底层 / 中间层 / 最上层）。存进 waveSlot 的仍然是
+      // 老格式 ——「从最底到最上的频段排列」字符串，所以存档不用迁移。
+      // 位置 = 槽位，数字 = 频段；槽位决定这一层的幅度/不透明/模糊与绘制先后
+      //（window.js 里按槽位读 LAYER_STYLE 和 waveOpa*/waveBlur*），频段只决定
+      // 这一层画哪条曲线、彩虹模式下是什么颜色。
+      //
+      // 每行给出的是"把这一格换成某频段之后的完整排列"：
+      // 如果那个频段已经占着别的槽，两边就对调。
+      // 这样槽位永远是一个完整排列，不会出现"两个槽都是低频、高频不见了"。
+      const waveSlotRows = on => {
+        if (!on) return [];
+        const n = Number(draft.layers) >= 3 ? 3 : 2;
+        const BAND = ['低', '中', '高'];
+        // 归一化：去重、补齐、截断。老存档里可能是 '012' 而现在是 2 层，
+        // 也可能是个被手改坏的字符串 —— 一律先压成一个合法的排列。
+        let cur = String(draft.waveSlot || '012')
+          .split('')
+          .map(Number)
+          .filter(v => Number.isInteger(v) && v >= 0 && v < n);
+        cur = cur.filter((v, i) => cur.indexOf(v) === i);
+        for (let i = 0; i < n; i += 1) if (cur.indexOf(i) < 0) cur.push(i);
+        cur = cur.slice(0, n);
+        const curStr = cur.join('');
+        const names = n >= 3 ? ['最底层', '中间层', '最上层'] : ['最底层', '最上层'];
+        return names.map((label, slot) => {
+          const seg = segment('waveSlot',
+            Array.from({ length: n }, (_, band) => {
+              const arr = cur.slice();
+              const at = arr.indexOf(band);
+              if (at >= 0 && at !== slot) arr[at] = arr[slot];
+              arr[slot] = band;
+              return { label: BAND[band], value: arr.join('') };
+            }),
+            curStr);
+          // 行内「预设 X」按这一行的槽位翻译：预设值可能是别的排列，直接拿整串去
+          // 匹配选项会匹配不到，界面上就冒出「预设 012」这种看不懂的字
+          seg.__lsFmt = value => {
+            const str = String(value == null ? '' : value);
+            const v = Number(str[slot]);
+            return Number.isInteger(v) && BAND[v] ? BAND[v] : showVal(value);
+          };
+          // 提示只挂在最后一行，几行都挂同一条太吵
+          return subField(label, seg,
+            slot === n - 1
+              ? '选的是这一层画哪个频段：最底层垫在后面、默认最虚，最上层压在最前、默认最实；不透明和模糊跟着层走，彩虹色仍按频段'
+              : '');
+        });
+      };
 
       // 组内小标题：和 view 里的分组不是一回事 —— 分组是总览里的一格，
       // 这里只是把一组里的控件再分一小段（3D 那组按 X/Y/Z 轴分）
@@ -1851,7 +1972,7 @@ export function activate(ctx) {
       const TRANS_NAME = { off: '不显示', cur: '当前行', all: '全部' };
       const CHAR_NAME = { fill: '渐变', stroke: '描边', jump: '跳字' };
       const COLOR_NAME = { accent: '封面色', gray: '灰阶', custom: '自定义' };
-      const SIDE_NAME = { ticks: '刻度', beam: '边缘光' };
+      const SIDE_NAME = { ticks: '刻度', beam: '边缘光', wing: '星翼' };
       const SIDE_COLOR_NAME = { spec: '频谱色', cover: '封面色', custom: '自定义' };
       const GLOW_NAME = { line: '整句辉光', char: '逐字辉光', off: '无辉光' };
       const pick = (map, key) => (map[key] !== undefined ? map[key] : String(key || '—'));
@@ -1919,12 +2040,18 @@ export function activate(ctx) {
         }),
         '频谱': () => ({
           big: pick(SPEC_NAME, draft.spectrumStyle),
-          sub: pick(COLOR_NAME, draft.specColorMode) + ' · 高 ' + draft.spectrumHeight + '%',
+          sub: pick(COLOR_NAME, draft.specColorMode)
+            + (draft.spectrumStyle === 'wave' && draft.waveStyle === 'ripple' ? ' · 浪尖回声' : '')
+            + ' · 高 ' + draft.spectrumHeight + '%',
         }),
         '侧边': () => ({
           big: draft.sideBars ? pick(SIDE_NAME, draft.sideMode) : '关闭',
           sub: draft.sideBars
-            ? (draft.sideMode === 'ticks' ? draft.tickCount + ' 条 · ' : '厚 ' + draft.sideWidth + 'px · ')
+            ? (draft.sideMode === 'ticks'
+                ? draft.tickCount + ' 条 · '
+                : draft.sideMode === 'wing'
+                  ? '翼展 ' + (Number(draft.wingSpan) || 76) + 'px · '
+                  : '厚 ' + draft.sideWidth + 'px · ')
               + pick(SIDE_COLOR_NAME, draft.sideColorMode)
             : '不显示律动',
         }),
@@ -2561,6 +2688,22 @@ export function activate(ctx) {
               : []),
             { label: '关闭', value: 'off' },
           ])),
+          // 波浪样式：放在频谱颜色上面，只有波浪形态才出现。
+          // 默认值固定在 DEFAULTS/LOOK_BASE/CFG_DEFAULTS 里（'default'），
+          // 老存档没有这个键 → 走默认；新加的「浪尖回声」来自 spectrum-strip.html。
+          showSpectrum && style === 'wave'
+            ? field('波浪样式', segment('waveStyle', [
+              { label: '默认', value: 'default' },
+              { label: '浪尖回声', value: 'ripple' },
+            ]), '默认 = 多层渐变叠浪；浪尖回声 = 每层主浪 + 最上层独有的回声线、浪峰线和浪尖白光；单色时封面色自动三段渐变，自定义单色可开「单色渐变」')
+            : null,
+          // 浪尖回声的两条附属细线（都只在最上层画），各自可关
+          showSpectrum && style === 'wave' && String(draft.waveStyle || 'default') === 'ripple'
+            ? indent(toggle('waveEchoLine', '回声线', '慢半拍跟出来的旧浪轮廓，比主浪低一截；关 = 不画这条线'))
+            : null,
+          showSpectrum && style === 'wave' && String(draft.waveStyle || 'default') === 'ripple'
+            ? indent(toggle('waveCrestLine', '浪峰线', '把浪峰留住片刻再缓慢落下的线；关 = 不画这条线'))
+            : null,
           showSpectrum
             ? field('频谱颜色', segment('specColorMode', [
               { label: '封面色', value: 'accent' },
@@ -2574,6 +2717,11 @@ export function activate(ctx) {
             { label: '单色', value: 'solid' },
             { label: '按频率渐变', value: 'rainbow' },
           ]), style === 'ring' ? '圆环按绕圈的角度取色，正下方起笔偏低频、正上方偏高频' : '柱形按横向位置取色，波浪按各层频段取色') : null,
+          // 自定义单色的渐变开关：只在 浪尖回声 + 单色 + 自定义 时出现。
+          // 封面色没有这个开关 —— 浪尖回声的封面色单色本身就是自动三段渐变。
+          showSpectrum && style === 'wave' && draft.waveStyle === 'ripple' && draft.spectrumColorMode === 'solid' && draft.specColorMode === 'custom'
+            ? indent(toggle('waveSolidGrad', '单色渐变', '关 = 纯单色；开 = 用这个颜色推出三段相近色，沿整条波浪从左到右渐变'))
+            : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('低频颜色', colorPicker('specLowColor')) : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('中频颜色', colorPicker('specMidColor')) : null,
           showSpectrum && draft.spectrumColorMode === 'rainbow' ? subField('高频颜色', colorPicker('specHighColor')) : null,
@@ -2581,17 +2729,44 @@ export function activate(ctx) {
           showSpectrum && (style === 'bars' || style === 'ring') ? subField(style === 'ring' ? '圆环间距' : '柱间距', slider('barGap', 1, 16, 1, v => v + 'px'), '柱宽+间距越小，柱子越多') : null,
           showSpectrum && style === 'bars' ? indent(toggle('peakCap', '峰值帽', '柱顶留一条白线缓慢下落，VU 表的经典细节') ) : null,
           showSpectrum && style === 'wave' ? subField('波浪层数', segment('layers', [{ label: '2 层', value: 2 }, { label: '3 层', value: 3 }])) : null,
+          // ---- 层顺序：三个槽位，一格一格填 ----
+          // 之前是 6 个排列按钮。两个问题：想找「中低高」得在一排里扫一遍；
+          // 切到 2 层时整排按钮会换掉，读起来跳。
+          // 改成按槽位填 —— 最底 / 中间 / 最上 各一格，直接对着"我要谁在最前面"选。
+          ...waveSlotRows(showSpectrum && style === 'wave'),
+          // ---- 每层的实虚：下标是槽位（底 / 中 / 顶），跟着层走，不跟着频段走 ----
+          showSpectrum && style === 'wave'
+            ? subField('最底层不透明', slider('waveOpa0', 0, 100, 1, v => v + '%'))
+            : null,
+          showSpectrum && style === 'wave'
+            ? subField('最底层模糊', slider('waveBlur0', 0, 20, 1, v => (v ? v + 'px' : '关')))
+            : null,
+          showSpectrum && style === 'wave'
+            ? subField((Number(draft.layers) >= 3 ? '中间层' : '最上层') + '不透明', slider('waveOpa1', 0, 100, 1, v => v + '%'))
+            : null,
+          showSpectrum && style === 'wave'
+            ? subField((Number(draft.layers) >= 3 ? '中间层' : '最上层') + '模糊', slider('waveBlur1', 0, 20, 1, v => (v ? v + 'px' : '关')))
+            : null,
+          showSpectrum && style === 'wave' && Number(draft.layers) >= 3
+            ? subField('最上层不透明', slider('waveOpa2', 0, 100, 1, v => v + '%'))
+            : null,
+          showSpectrum && style === 'wave' && Number(draft.layers) >= 3
+            ? subField('最上层模糊', slider('waveBlur2', 0, 20, 1, v => (v ? v + 'px' : '关')))
+            : null,
+          showSpectrum && style === 'wave'
+            ? subField('波浪平滑', slider('waveSmooth', 0, 8, 1, v => (v ? String(v) : '关闭')),
+              '把相邻几档频谱先平均一下再画。单位是「几档频谱」不是像素：3 约等于把 7 档揉成一段，中/高频层每档在屏上约 15px，正好抹掉那些一两个像素的小坑。它只削碎砾、不动大浪 —— 想连起伏一起压平去调上面的「频谱起伏」')
+            : null,
           showSpectrum
             ? field(style === 'ring' ? '圆环长度' : '频谱高度', slider('spectrumHeight', 6, 22, 1, v => v + '%'),
               style === 'ring' ? '柱子从圆边上往外伸多长（受栏宽和窗口高度限制，伸不出去就自动收短）' : '')
             : null,
-          showSpectrum && style !== 'ring' ? toggle('specMirror', '频谱倒影', '把频谱镜像一层翻到上方，像放在玻璃台面上') : null,
+          showSpectrum && style !== 'ring' ? toggle('specMirror', '频谱镜像', '把频谱上下翻转一层贴到窗口最上面，像天花板下的一片水。中间整块留给歌词，不挡字') : null,
           showSpectrum && draft.specMirror
-            ? subField('倒影浓度', slider('specMirrorAmt', 10, 100, 5, v => v + '%'))
+            ? subField('镜像浓度', slider('specMirrorAmt', 10, 100, 5, v => v + '%'))
             : null,
           showSpectrum ? toggle('chorusFx', '副歌增强', '副歌段落背景光更亮、频谱略微抬高，整首歌更有起伏') : null,
-          showSpectrum ? field('频谱起伏', slider('gain', 10, 200, 5, v => (v / 100).toFixed(2) + '×'), '越大对比越强（峰更尖、谷更深），越小越平越矮') : null,
-          showSpectrum ? field('律动强度', slider('punch', 0, 250, 5, v => (v / 100).toFixed(2) + '×'), '0 = 只看响度；1.0 以上强化鼓点') : null,
+          showSpectrum ? field('频谱起伏', slider('gain', 10, 200, 5, v => (v / 100).toFixed(2) + '×'), '越大峰越尖、谷越深；越小越平。调的是高低差，整排不会跟着塌下去（1.00× = 原样）') : null,
           showSpectrum ? field('延迟补偿', slider('specDelay', 0, 600, 10, v => (v ? v + ' ms' : '关闭')), '频谱与侧光整体滞后多少毫秒。蓝牙耳机常有 150–250ms 延迟、画面比声音早，调大就能对上（歌词不受影响）') : null,
 
           groupTitle('侧边'),
@@ -2599,19 +2774,26 @@ export function activate(ctx) {
           showSide ? subField('样式', segment('sideMode', [
             { label: '刻度', value: 'ticks' },
             { label: '边缘光', value: 'beam' },
+            { label: '星翼', value: 'wing' },
           ])) : null,
           showSide && sideStyle === 'ticks' ? subField('刻度数量', slider('tickCount', 8, 56, 2, v => v + ' 条')) : null,
           showSide && sideStyle === 'ticks' ? subField('刻度长度', slider('tickLen', 6, 48, 2, v => v + 'px')) : null,
           showSide && sideStyle === 'ticks' ? subField('刻度粗细', slider('barWidth', 1, 10, 1, v => v + 'px')) : null,
+          showSide && sideStyle === 'wing' ? subField('翼展', slider('wingSpan', 24, 180, 2, v => v + 'px'), '星翼从窗口边缘往内伸出的宽度；原图左右两翼只取贴着窗边的一侧，右侧镜像贴合。中心光核会随低频重拍亮灭') : null,
           showSide ? subField('颜色', segment('sideColorMode', [
             { label: '频谱色', value: 'spec' },
             { label: '封面色', value: 'cover' },
             { label: '自定义', value: 'custom' },
-          ]), '刻度与边缘光共用；封面色=从专辑封面取色') : null,
+          ]), '刻度、边缘光与星翼共用；封面色=从专辑封面取色') : null,
           showSide && draft.sideColorMode === 'custom' ? subField('色值', colorPicker('sideTint')) : null,
           showSide && sideStyle === 'beam' ? subField('边缘厚度', slider('sideWidth', 1, 12, 1, v => v + 'px'), '鼓点冲击时会自动变粗') : null,
           showSide && sideStyle === 'beam' ? subField('亮区长度', slider('sideLength', 60, 600, 20, v => v + 'px'), '静息时中间亮区的长度，能量满时扩展到全高') : null,
-          showSide && sideStyle === 'beam' ? subField('律动灵敏度', slider('beamSpeed', 0, 100, 5, v => String(v)), '越大收放越快；越小越绵长') : null,
+          // 这一项驱动的是「拍点加多少亮」，落在边缘光/呼吸/对撞/间奏线上，
+          // 跟频谱怎么画没关系；侧光关掉但开着节拍呼吸时也留着，否则找不到入口。
+          (showSide && sideStyle === 'beam') || draft.breath
+            ? subField('律动强度', slider('punch', 0, 250, 5, v => (v / 100).toFixed(2) + '×'), '鼓点跳多狠。0 = 只看响度、拍点不再额外加亮；越大越跳。边缘光、节拍呼吸、背景对撞、间奏线都跟着它走')
+            : null,
+          showSide && sideStyle === 'beam' ? subField('律动灵敏度', slider('beamSpeed', 0, 100, 5, v => String(v)), '越大越容易吃到鼓点、收放也越快；越小越绵长（只跟大拍）') : null,
           showSide && sideStyle === 'beam' && draft.sideColorMode !== 'custom' && draft.sideColorMode !== 'cover' ? subField('变色速度', slider('sideHue', 0, 180, 5, v => (v === 0 ? '不变色' : String(v))), '色相滚动的快慢，越响转得越快') : null,
           showSide && sideStyle === 'beam' ? subField('辉光扩散', slider('sideGlow', 0, 40, 2, v => v + 'px'), '光向外散开的范围，越大越像氛围灯') : null,
 
@@ -2650,22 +2832,40 @@ export function activate(ctx) {
         const groups = splitGroups(items);
         const inDetail = view.value !== 'home' && groups.some(group => group.title === view.value);
 
-        return h('div', { class: 'ls-panel' }, [
-          // 固定底色：暗底 + 两团主题色的光（左上暖、右下冷），跟正在放什么都不相干。
-          // 光晕颜色走 CSS 变量，宿主换主题时跟着变，但换歌不会。
-          h('div', { class: 'ls-bg' }, [
-            h('div', { class: 'ls-bg-a' }),
-            h('div', { class: 'ls-bg-b' }),
-            h('div', { class: 'ls-veil' }),
+        // 顶部两个页签：介绍（原 manifest 简介）/ 更新内容
+        const aboutBlock = h('div', { class: 'ls-about' }, [
+          h('div', { class: 'ls-about-tabs', role: 'tablist', 'aria-label': '插件说明' }, [
+            ...[['intro', '介绍'], ['update', '更新内容']].map(([key, label]) =>
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                class: 'ls-about-tab' + (aboutTab.value === key ? ' on' : ''),
+                'aria-selected': aboutTab.value === key ? 'true' : 'false',
+                onClick: () => { aboutTab.value = key; },
+              }, label)),
           ]),
-          inDetail ? detailNode(groups) : homeNode(groups),
+          h('div', { class: 'ls-about-txt', role: 'tabpanel' }, aboutTab.value === 'update' ? UPDATE_TEXT : ABOUT_TEXT),
+        ]);
+
+        return h('div', { class: 'ls-wrap' }, [
+          aboutBlock,
+          h('div', { class: 'ls-panel' }, [
+            // 固定底色：暗底 + 两团主题色的光（左上暖、右下冷），跟正在放什么都不相干。
+            // 光晕颜色走 CSS 变量，宿主换主题时跟着变，但换歌不会。
+            h('div', { class: 'ls-bg' }, [
+              h('div', { class: 'ls-bg-a' }),
+              h('div', { class: 'ls-bg-b' }),
+              h('div', { class: 'ls-veil' }),
+            ]),
+            inDetail ? detailNode(groups) : homeNode(groups),
+          ]),
         ]);
       };
     },
   });
 
   try {
-    ctx.ui.settings.define({ title: '桌面词幕设置', component: SettingsPanel });
+    ctx.ui.settings.define({ title: '桌面词幕设置', description: ' ', component: SettingsPanel });
   } catch (error) {
     console.warn('[lyric-stage] 注册设置面板失败', error);
   }
